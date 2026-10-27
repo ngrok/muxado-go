@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -255,5 +256,142 @@ func TestAcceptorCanWriteAfterSynFin(t *testing.T) {
 	}
 	if err != nil || string(got) != "response" {
 		t.Fatalf("opener read %q, %v; want %q", got, err, "response")
+	}
+}
+
+func TestWriteDeadlineWhileWindowFull(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		deadline func() time.Time
+	}{
+		{name: "expired before the write", deadline: time.Now},
+		{name: "expires while the write waits", deadline: func() time.Time { return time.Now().Add(50 * time.Millisecond) }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			local, remote := newFakeConnPair()
+			go func() { _, _ = io.Copy(io.Discard, remote) }()
+			s := Client(local, &Config{MaxWindowSize: 10})
+			defer func() { _ = s.Close() }()
+
+			str, err := s.OpenStream()
+			if err != nil {
+				t.Fatalf("Failed to open stream: %v", err)
+			}
+			if _, err := str.Write(make([]byte, 10)); err != nil {
+				t.Fatalf("Failed to fill the window: %v", err)
+			}
+			if err := str.SetWriteDeadline(tc.deadline()); err != nil {
+				t.Fatalf("Failed to set the write deadline: %v", err)
+			}
+
+			_, err = str.Write([]byte{0})
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Write returned %v, expected %v", err, os.ErrDeadlineExceeded)
+			}
+			if code, _ := GetError(err); code != WriteTimeout {
+				t.Fatalf("Write returned %v, expected a WriteTimeout error code", err)
+			}
+			var netErr net.Error
+			if !errors.As(err, &netErr) || !netErr.Timeout() {
+				t.Fatalf("Write returned %v, expected a net.Error that is a timeout", err)
+			}
+		})
+	}
+}
+
+// Close does not cut off a Write that is waiting for window: it waits for
+// the Write, as it always has, and every byte reaches the remote before the
+// FIN. Cutting the Write off and sending a FIN would hand the remote a
+// truncated stream that looks complete. A write deadline is how a caller
+// gives up on such a Write (see TestSetWriteDeadlineDuringBlockedWrite).
+func TestCloseWaitsForBlockedWrite(t *testing.T) {
+	t.Parallel()
+
+	c, s := net.Pipe()
+	client, server := Client(c, nil), Server(s, nil)
+	defer func() { _ = client.Close() }()
+	defer func() { _ = server.Close() }()
+	accepted := make(chan Stream, 1)
+	go func() {
+		str, err := server.AcceptStream()
+		if err == nil {
+			accepted <- str
+		}
+	}()
+
+	str, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 1 << 20 // four windows: the Write waits for the remote to read
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := str.Write(make([]byte, size))
+		wrote <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	closed := make(chan struct{})
+	go func() { _ = str.Close(); close(closed) }()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while a Write was still waiting for window")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	remote := <-accepted
+	n, err := io.Copy(io.Discard, remote)
+	if n != size || err != nil {
+		t.Fatalf("remote read %d bytes, %v; want %d, nil", n, err, size)
+	}
+	if err := <-wrote; err != nil {
+		t.Fatalf("Write = %v", err)
+	}
+	<-closed
+}
+
+// SetWriteDeadline does not wait for a Write in progress, and the new
+// deadline applies to a Write that is already waiting for window.
+func TestSetWriteDeadlineDuringBlockedWrite(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	go func() { _, _ = io.Copy(io.Discard, remote) }()
+	s := Client(local, &Config{MaxWindowSize: 10})
+	defer func() { _ = s.Close() }()
+
+	str, err := s.OpenStream()
+	if err != nil {
+		t.Fatalf("Failed to open stream: %v", err)
+	}
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := str.Write(make([]byte, 11)) // one more byte than the window
+		wrote <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	set := make(chan struct{})
+	go func() {
+		_ = str.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+		close(set)
+	}()
+	select {
+	case <-set:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SetWriteDeadline blocked behind a Write that is waiting for window")
+	}
+	select {
+	case err := <-wrote:
+		if code, _ := GetError(err); code != WriteTimeout {
+			t.Fatalf("Write returned %v, want a write timeout", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Write still blocked after its deadline passed")
 	}
 }

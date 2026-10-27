@@ -38,7 +38,8 @@ type stream struct {
 	buf            buffer         // buffer for data coming in from the remote side
 	window         windowManager  // manages the outbound window
 	writer         sync.Mutex     // only one writer at a time
-	writeDeadline  time.Time      // deadline for writes (protected by writer mutex)
+	deadlineMu     sync.Mutex     // protects writeDeadline; never held while blocking
+	writeDeadline  time.Time      // deadline for writes
 	windowSize     uint32         // max window size
 	frData         *frame.Data    // data frame used in writes (protected by writer mutex)
 	frDataImpl     frame.Data     // what frData points to until a write gives up on it
@@ -130,11 +131,21 @@ func (s *stream) SetReadDeadline(dl time.Time) error {
 	return nil
 }
 
+// SetWriteDeadline sets the deadline for future writes and for a Write that
+// is waiting for window. It does not wait for a Write in progress.
 func (s *stream) SetWriteDeadline(dl time.Time) error {
-	s.writer.Lock()
+	s.deadlineMu.Lock()
 	s.writeDeadline = dl
-	s.writer.Unlock()
+	s.deadlineMu.Unlock()
+	// wake a Write waiting for window, so that it sees the new deadline
+	s.windowImpl.poke()
 	return nil
+}
+
+func (s *stream) getWriteDeadline() time.Time {
+	s.deadlineMu.Lock()
+	defer s.deadlineMu.Unlock()
+	return s.writeDeadline
 }
 
 func (s *stream) CloseWrite() error {
@@ -269,9 +280,9 @@ func (s *stream) write(buf []byte, fin bool) (n int, err error) {
 		writeReqSize := min(0x00FFFFFF, bytesRemaining)
 
 		// and then reduce that to however much is available in the window
-		// this blocks until window is available and may not return all that we asked for
+		// this waits until window is available and may not return all that we asked for
 		var writeSize int
-		if writeSize, err = s.window.Decrement(writeReqSize); err != nil {
+		if writeSize, err = s.takeWindow(writeReqSize); err != nil {
 			s.writer.Unlock()
 			return
 		}
@@ -290,7 +301,7 @@ func (s *stream) write(buf []byte, fin bool) (n int, err error) {
 		}
 
 		// write the frame
-		if err = s.session.writeFrame(s.frData, s.writeDeadline); err != nil {
+		if err = s.session.writeFrame(s.frData, s.getWriteDeadline()); err != nil {
 			// writeFrame gives up on a timeout or when the session dies,
 			// but the session's writer may already have the frame and still
 			// be writing it out. Leave that frame to the writer and pack
@@ -317,6 +328,41 @@ func (s *stream) write(buf []byte, fin bool) (n int, err error) {
 
 	s.writer.Unlock()
 	return
+}
+
+// takeWindow takes up to want bytes of send window. If there is none, it
+// waits for the remote to grant more until the write deadline passes or the
+// window fails (the stream is reset or the session dies). Nothing is taken
+// unless it returns a nil error.
+func (s *stream) takeWindow(want int) (int, error) {
+	for {
+		got, ready, err := s.windowImpl.tryDecrement(want)
+		if err != nil || got > 0 || want == 0 {
+			return got, err
+		}
+
+		// Out of window. SetWriteDeadline signals ready, which exists now,
+		// so a deadline set from here on wakes us. Check one set before it
+		// existed.
+		dl := s.getWriteDeadline()
+		if dl.IsZero() {
+			<-ready
+			continue
+		}
+		d := time.Until(dl)
+		if d <= 0 {
+			return 0, writeTimeout
+		}
+		t := getTimer(d)
+		select {
+		case <-ready:
+			putTimer(t)
+		case <-t.C:
+			// the deadline may have been moved later while this was waiting
+			// to be woken; look again, and time out above if it was not
+			putTimer(t)
+		}
+	}
 }
 
 // sendWindowUpdate sends a window increment frame
