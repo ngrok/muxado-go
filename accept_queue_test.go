@@ -1,6 +1,7 @@
 package muxado
 
 import (
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -204,5 +205,74 @@ func TestAcceptAfterClose(t *testing.T) {
 	}
 	if _, err := sess.AcceptStream(); err == nil {
 		t.Fatal("Accept on a closed session succeeded")
+	}
+}
+
+// A stream that is refused because the accept queue is full must not stay
+// registered with the session: nothing would ever remove it.
+func TestRefusedStreamsAreNotLeaked(t *testing.T) {
+	t.Parallel()
+	local, remote := newFakeConnPair()
+	sess := Server(local, &Config{AcceptBacklog: 1}).(*session)
+	defer func() { _ = sess.Close() }()
+	fr := frame.NewFramer(remote, remote)
+	// Without the fix nothing answers the late data below and ReadFrame
+	// would wait for ever: fail in seconds instead.
+	watchdog := time.AfterFunc(5*time.Second, func() { _ = remote.Close() })
+	defer watchdog.Stop()
+
+	const refused = 20
+	go func() {
+		// stream 1 fills the queue, the rest are refused
+		for i := 0; i <= refused; i++ {
+			f := new(frame.Data)
+			if err := f.Pack(frame.StreamId(1+2*i), make([]byte, 1000), false, true); err != nil {
+				panic(err)
+			}
+			if err := fr.WriteFrame(f); err != nil {
+				return
+			}
+		}
+		// a ping of sorts: data for a refused stream, which no longer exists
+		f := new(frame.Data)
+		if err := f.Pack(3, []byte("late"), false, false); err != nil {
+			panic(err)
+		}
+		_ = fr.WriteFrame(f)
+	}()
+
+	for i := 1; i <= refused; i++ {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rst, ok := f.(*frame.Rst)
+		if !ok || rst.StreamId() != frame.StreamId(1+2*i) || ErrorCode(rst.ErrorCode()) != AcceptQueueFull {
+			t.Fatalf("got %v, want RST of stream %d with ACCEPT_QUEUE_FULL", f, 1+2*i)
+		}
+	}
+	// the late data is answered like data for any stream that is gone
+	f, err := fr.ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rst, ok := f.(*frame.Rst); !ok || rst.StreamId() != 3 || ErrorCode(rst.ErrorCode()) != StreamClosed {
+		t.Fatalf("got %v, want RST of stream 3 with STREAM_CLOSED", f)
+	}
+
+	sess.streams.RLock()
+	n := len(sess.streams.table)
+	sess.streams.RUnlock()
+	if n != 1 {
+		t.Fatalf("session holds %d streams, want only the 1 that is waiting to be accepted", n)
+	}
+
+	// the stream that did fit is intact
+	str, err := sess.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := io.ReadFull(str, make([]byte, 1000)); n != 1000 || err != nil {
+		t.Fatalf("read %d, %v from the accepted stream", n, err)
 	}
 }

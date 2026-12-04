@@ -574,7 +574,16 @@ RETRY:
 			return newErr(InternalError, fmt.Errorf("failed to pack accept overflow RST: %v", err))
 		}
 		_ = s.writeFrameAsync(rstF)
-		// XXX close the stream!
+
+		// The remote has been told that the stream is gone, and the
+		// application will never be given it, so nothing would ever remove
+		// it from the session: forget it now. Whatever the remote has
+		// already sent on it is answered like data for any closed stream.
+		str.closeWith(newErr(AcceptQueueFull, errors.New("accept queue full")))
+
+		// the SYN's payload still has to be consumed to get to the next frame
+		_, err := io.Copy(io.Discard, f.Reader())
+		return err
 	}
 
 	// handle the stream data
