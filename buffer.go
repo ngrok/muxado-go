@@ -40,7 +40,8 @@ func (b *inboundBuffer) ReadFrom(rd io.Reader) (n int64, err error) {
 	var n64 int64
 	b.mu.Lock()
 	if b.err != nil {
-		if _, err = io.ReadAll(rd); err == nil {
+		// the frame still has to be consumed to get to the next one
+		if _, err = io.Copy(io.Discard, rd); err == nil {
 			err = errBufferClosed
 		}
 		goto DONE
