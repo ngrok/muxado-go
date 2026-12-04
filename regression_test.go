@@ -318,6 +318,69 @@ func TestTransportClosedWhenWaitReturns(t *testing.T) {
 	}
 }
 
+// A Write of no bytes sends nothing, so it must leave the SYN for the first
+// frame that is sent. It used to spend it: the next Write went out without
+// SYN, and the remote answered the unknown stream with an RST.
+func TestEmptyFirstWriteKeepsSyn(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	sess := Client(local, nil)
+	defer func() { _ = sess.Close() }()
+	peer := newRawPeer(t, remote)
+
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := str.Write(nil); n != 0 || err != nil {
+		t.Fatalf("Write(nil) = %d, %v", n, err)
+	}
+	if _, err := str.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if f := peer.next(); f.ftype != frame.TypeData || !f.flags.IsSet(frame.FlagDataSyn) {
+		t.Fatalf("first frame is %v with flags %d, want DATA with SYN", f.ftype, f.flags)
+	}
+}
+
+// When several goroutines make a new stream's first Write at once, the frame
+// that goes out first carries the SYN, whichever Write it belongs to.
+func TestConcurrentFirstWritesSendSynFirst(t *testing.T) {
+	t.Parallel()
+
+	for range 50 {
+		local, remote := newFakeConnPair()
+		sess := Client(local, nil)
+		peer := newRawPeer(t, remote)
+
+		str, err := sess.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		const writers = 4
+		errc := make(chan error, writers)
+		for range writers {
+			go func() {
+				_, err := str.Write([]byte("x"))
+				errc <- err
+			}()
+		}
+		for range writers {
+			if err := <-errc; err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range writers {
+			f := peer.next()
+			if syn := f.flags.IsSet(frame.FlagDataSyn); syn != (i == 0) {
+				t.Fatalf("frame %d has SYN %v", i, syn)
+			}
+		}
+		_ = sess.Close()
+	}
+}
+
 // A write that races a local Close gets a muxado error, never the transport's
 // own error about the connection the session has just closed.
 func TestWriteDuringCloseGetsSessionError(t *testing.T) {

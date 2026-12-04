@@ -264,11 +264,6 @@ func (s *stream) resetWith(errorCode ErrorCode, resetErr error) {
 }
 
 func (s *stream) write(buf []byte, fin bool) (n int, err error) {
-	var synFlag bool
-	if atomic.CompareAndSwapUint32(&s.synOnce, 0, 1) {
-		synFlag = true
-	}
-
 	// a write call can pass a buffer larger that we can send in a single frame
 	// only allow one writer at a time to prevent interleaving frames from concurrent writes
 	s.writer.Lock()
@@ -292,6 +287,13 @@ func (s *stream) write(buf []byte, fin bool) (n int, err error) {
 
 		// only send fin for the last frame
 		finFlag := fin && end == bufSize
+
+		// The first frame that the stream sends opens it. Decide whether
+		// this is that frame only now, under the writer lock and once it
+		// has window: a Write that gives up while waiting for window, or
+		// that loses the race for the lock, must leave the SYN for the
+		// frame that is actually sent first.
+		synFlag := atomic.CompareAndSwapUint32(&s.synOnce, 0, 1)
 
 		// make the frame
 		if err = s.frData.Pack(s.id, buf[start:end], finFlag, synFlag); err != nil {
@@ -323,7 +325,6 @@ func (s *stream) write(buf []byte, fin bool) (n int, err error) {
 			// handles the empty buffer with fin case
 			fin = false
 		}
-		synFlag = false
 	}
 
 	s.writer.Unlock()
