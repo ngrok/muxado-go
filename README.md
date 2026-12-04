@@ -1,5 +1,6 @@
 [![Go Reference](https://pkg.go.dev/badge/golang.ngrok.com/muxado.svg)](https://pkg.go.dev/golang.ngrok.com/muxado)
 [![CI](https://github.com/ngrok/muxado-go/actions/workflows/ci.yml/badge.svg)](https://github.com/ngrok/muxado-go/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/ngrok/muxado-go/graph/badge.svg)](https://codecov.io/gh/ngrok/muxado-go)
 # muxado - Stream multiplexing for Go 
 
 muxado implements a general purpose stream-multiplexing protocol. muxado allows clients applications

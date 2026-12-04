@@ -16,6 +16,7 @@
           go-tools
           golangci-lint
           gopls
+          gotestsum # JUnit reports for Codecov (CI)
         ];
       };
     }));

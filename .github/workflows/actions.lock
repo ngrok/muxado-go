@@ -7,6 +7,7 @@ workflows:
         - 'actions/checkout@v7.0.1'
     '.github/workflows/ci.yml':
         - 'actions/checkout@v7.0.1'
+        - 'codecov/codecov-action@v7.1.1'
         - 'jrobsonchase/direnv-action@v0.7'
 dependencies:
     'actions/cache@v3':
@@ -19,11 +20,23 @@ dependencies:
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
         owner_id: 44036562
         repo_id: 197814629
+    'actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd':
+        ref: 'v8.0.0'
+        commit: 'sha1-ed597411d8f924073f98dfc5c65a23a2325f34cd'
+        owner_id: 44036562
+        repo_id: 205262760
     'cachix/install-nix-action@v18':
         ref: 'v18'
         commit: 'sha1-daddc62a2e67d1decb56e028c9fa68344b9b7c2a'
         owner_id: 36824654
         repo_id: 212301524
+    'codecov/codecov-action@v7.1.1':
+        ref: 'v7.1.1'
+        commit: 'sha1-303a32d7a59b442fa8d48b6a1cc6825c09c847a5'
+        owner_id: 8226205
+        repo_id: 200299178
+        uses:
+            - 'actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd'
     'jrobsonchase/direnv-action@v0.7':
         ref: 'v0.7'
         commit: 'sha1-57d5101f123f9106acdd8797515c262b565ec7a5'
