@@ -57,6 +57,11 @@ type sessionPrivate interface {
 // //////////////////////////////
 // public interface
 // //////////////////////////////
+
+// newStream makes a stream. fin reports whether the remote's SYN also carried a
+// FIN. It is not used here: a FIN only ends what the remote sends, which
+// handleStreamData records when it handles that first frame, and this side can
+// still write.
 func newStream(sess sessionPrivate, id frame.StreamId, windowSize uint32, fin bool, init bool) streamPrivate {
 	str := &stream{
 		id:         id,
@@ -71,10 +76,6 @@ func newStream(sess sessionPrivate, id frame.StreamId, windowSize uint32, fin bo
 	str.window = &str.windowImpl
 	str.bufImpl.Init(int(windowSize))
 	str.buf = &str.bufImpl
-
-	if fin {
-		str.window.SetError(streamClosed)
-	}
 	return str
 }
 
