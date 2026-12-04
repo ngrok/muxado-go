@@ -7,10 +7,6 @@ import (
 	"golang.ngrok.com/muxado/v2/frame"
 )
 
-const (
-	initMapCapacity = 128 // not too much extra memory wasted to avoid allocations
-)
-
 // streamMap is a map of stream ids -> streams guarded by a read/write lock
 type streamMap struct {
 	sync.RWMutex
@@ -73,5 +69,8 @@ func (m *streamMap) Drain() map[frame.StreamId]streamPrivate {
 }
 
 func newStreamMap() *streamMap {
-	return &streamMap{table: make(map[frame.StreamId]streamPrivate, initMapCapacity)}
+	// No size hint: sized for 128 streams up front, the table costs 6.6KB
+	// per session whether or not it ever has a stream. Most sessions carry a
+	// handful, and the ones that carry many grow the table as they go.
+	return &streamMap{table: make(map[frame.StreamId]streamPrivate)}
 }
