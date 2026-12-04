@@ -45,7 +45,7 @@ type session struct {
 	transport   io.ReadWriteCloser // multiplexing over this transport stream
 	framer      frame.Framer       // framer
 	streams     *streamMap         // all active streams
-	accept      chan streamPrivate // new streams opened by the remote
+	accept      *acceptQueue       // new streams opened by the remote
 	isLocal     parityFn           // determines if a stream id is local or remote
 	writeFrames chan writeReq      // write requests for the framer
 
@@ -80,7 +80,7 @@ func newSession(transport io.ReadWriteCloser, config *Config, isClient bool) Ses
 		transport:   transport,
 		framer:      config.NewFramer(transport, transport),
 		streams:     newStreamMap(),
-		accept:      make(chan streamPrivate, config.AcceptBacklog),
+		accept:      newAcceptQueue(int(config.AcceptBacklog)),
 		writeFrames: make(chan writeReq, config.writeFrameQueueDepth),
 		dead:        make(chan struct{}),
 		config:      config,
@@ -138,14 +138,20 @@ func (s *session) OpenStream() (Stream, error) {
 }
 
 func (s *session) AcceptStream() (Stream, error) {
-	select {
-	case str, ok := <-s.accept:
-		if ok {
+	for {
+		if str, ok := s.accept.pop(); ok {
 			return str, nil
-		} else {
-			<-s.dead
 		}
-	case <-s.dead:
+		select {
+		case <-s.accept.ready:
+			continue
+		case <-s.dead:
+		}
+		// a stream can be queued between the pop above and the session dying
+		if str, ok := s.accept.pop(); ok {
+			return str, nil
+		}
+		break
 	}
 
 	if s.dieErr == nil {
@@ -350,7 +356,6 @@ func (s *session) writer() {
 // reader() reads frames from the underlying transport and handles passes them to handleFrame
 func (s *session) reader() {
 	defer s.recoverPanic("reader()")
-	defer close(s.accept)
 	for {
 		f, err := s.framer.ReadFrame()
 		if err != nil {
@@ -516,13 +521,11 @@ func (s *session) handleSyn(f *frame.Data) (err error) {
 		return closeError
 	}
 
-	// put the new stream on the accept channel
+	// put the new stream on the accept queue
 	var retry bool
 RETRY:
-	select {
-	case s.accept <- str:
-	default:
-		// The accept channel is full.
+	if !s.accept.push(str) {
+		// The accept queue is full.
 		//
 		// The Go scheduler can put you into a place where there are goroutines
 		// waiting to accept from the full channel but this Goroutine is hogging
