@@ -4,11 +4,18 @@ on:
   push:
     branches: [ "main" ]
   pull_request:
-    branches: [ "main" ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       id-token: write # Codecov upload via OIDC
@@ -16,15 +23,11 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: jrobsonchase/direnv-action@v0.7
       - name: Build
-        run: go build -v ./...
-      # -coverpkg names the module path, not ./..., because .envrc puts the
-      # module cache under .direnv/ and ./... would match every dependency.
+        run: make build
       - name: Test
-        run: >-
-          gotestsum --junitfile=junit.xml --format=standard-verbose --
-          -covermode=atomic -coverpkg=golang.ngrok.com/muxado/v2/... -coverprofile=cover.out ./...
+        run: make test
       - name: Lint
-        run: golangci-lint run . --tests=false
+        run: make lint
       # Upload even when tests fail, so failures reach Test Analytics.
       - name: Upload coverage to Codecov
         if: ${{ !cancelled() && github.repository == 'ngrok/muxado-go' }}
