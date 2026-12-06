@@ -59,9 +59,7 @@ func BenchmarkInboundBuffer(b *testing.B) {
 
 			produce := make(chan struct{}, 1)
 			var wg sync.WaitGroup
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				var r bytes.Reader
 				for range produce {
 					r.Reset(src)
@@ -69,7 +67,7 @@ func BenchmarkInboundBuffer(b *testing.B) {
 						return
 					}
 				}
-			}()
+			})
 
 			b.Cleanup(func() {
 				close(produce)

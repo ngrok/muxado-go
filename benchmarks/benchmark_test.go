@@ -159,11 +159,9 @@ func runBenchmark(b *testing.B, a adaptor, payloadSize int64, concurrency int) {
 
 	var closing atomic.Bool
 	var serverWg sync.WaitGroup
-	serverWg.Add(1)
-	go func() {
-		defer serverWg.Done()
+	serverWg.Go(func() {
 		serveEcho(b, serverSess, payloadSize, &closing)
-	}()
+	})
 
 	b.Cleanup(func() {
 		closing.Store(true)

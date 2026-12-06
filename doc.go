@@ -10,31 +10,31 @@
 //
 // Here's an example client which responds to simple JSON requests from a server.
 //
-//     conn, _ := net.Dial("tcp", "example.net:1234")
-//     sess := muxado.Client(conn)
-//     for {
-//         stream, _ := sess.Accept()
-//         go func(str net.Conn) {
-//             defer str.Close()
-//             var req Request
-//             json.NewDecoder(str).Decode(&req)
-//             response := handleRequest(&req)
-//             json.NewEncoder(str).Encode(response)
-//         }(stream)
-//     }
+//	conn, _ := net.Dial("tcp", "example.net:1234")
+//	sess := muxado.Client(conn)
+//	for {
+//	    stream, _ := sess.Accept()
+//	    go func(str net.Conn) {
+//	        defer str.Close()
+//	        var req Request
+//	        json.NewDecoder(str).Decode(&req)
+//	        response := handleRequest(&req)
+//	        json.NewEncoder(str).Encode(response)
+//	    }(stream)
+//	}
 //
 // Maybe the client wants to make a request to the server instead of just responding. This is easy as well:
 //
-//     stream, _ := sess.Open()
-//     req := Request{
-//         Query: "What is the meaning of life, the universe and everything?",
-//     }
-//     json.NewEncoder(stream).Encode(&req)
-//     var resp Response
-//     json.dec.Decode(&resp)
-//     if resp.Answer != "42" {
-//         panic("wrong answer to the ultimate question!")
-//     }
+//	stream, _ := sess.Open()
+//	req := Request{
+//	    Query: "What is the meaning of life, the universe and everything?",
+//	}
+//	json.NewEncoder(stream).Encode(&req)
+//	var resp Response
+//	json.dec.Decode(&resp)
+//	if resp.Answer != "42" {
+//	    panic("wrong answer to the ultimate question!")
+//	}
 //
 // muxado defines the following terms for clarity of the documentation:
 //

@@ -70,11 +70,9 @@ func BenchmarkStreamEcho(b *testing.B) {
 
 			var closing atomic.Bool
 			var serverWg sync.WaitGroup
-			serverWg.Add(1)
-			go func() {
-				defer serverWg.Done()
+			serverWg.Go(func() {
 				serveEcho(b, serverSess, sc.payloadSize, &closing)
-			}()
+			})
 
 			b.Cleanup(func() {
 				closing.Store(true)
@@ -395,9 +393,7 @@ func BenchmarkStreamOpenClose(b *testing.B) {
 
 			var closing atomic.Bool
 			var serverWg sync.WaitGroup
-			serverWg.Add(1)
-			go func() {
-				defer serverWg.Done()
+			serverWg.Go(func() {
 				var streamWg sync.WaitGroup
 				defer streamWg.Wait()
 				for {
@@ -419,7 +415,7 @@ func BenchmarkStreamOpenClose(b *testing.B) {
 						_ = s.Close()
 					}(str)
 				}
-			}()
+			})
 
 			b.Cleanup(func() {
 				closing.Store(true)
@@ -498,9 +494,7 @@ func BenchmarkTypedStreamOpenClose(b *testing.B) {
 
 			var closing atomic.Bool
 			var serverWg sync.WaitGroup
-			serverWg.Add(1)
-			go func() {
-				defer serverWg.Done()
+			serverWg.Go(func() {
 				var streamWg sync.WaitGroup
 				defer streamWg.Wait()
 				for {
@@ -525,7 +519,7 @@ func BenchmarkTypedStreamOpenClose(b *testing.B) {
 						_ = s.Close()
 					}(str)
 				}
-			}()
+			})
 
 			b.Cleanup(func() {
 				closing.Store(true)

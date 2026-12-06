@@ -24,7 +24,7 @@ test:
 	@echo "[test] ./benchmarks" && (cd ./benchmarks && go test -v -race -cover -timeout 2m ./...)
 
 lint:
-	@echo "[lint] ." && golangci-lint run ./... --tests=false
+	@echo "[lint] ." && golangci-lint run ./...
 	@echo "[lint] ./benchmarks" && (cd ./benchmarks && golangci-lint run ./...)
 
 tidy:

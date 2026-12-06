@@ -44,9 +44,11 @@ func TestDieRaceMissesOrphanedStream(t *testing.T) {
 	// returns from ReadFrame — but the reader is about to block in our
 	// factory. The goroutine unblocks when the transport is closed by die().
 	f := new(frame.Data)
-	f.Pack(1, []byte{}, false, true)
+	if err := f.Pack(1, []byte{}, false, true); err != nil {
+		t.Fatal(err)
+	}
 	fr := frame.NewFramer(remote, remote)
-	go fr.WriteFrame(f)
+	go func() { _ = fr.WriteFrame(f) }()
 
 	// Wait for the factory to be called. At this point the reader goroutine
 	// is inside handleSyn, between newStream and streams.Set.
@@ -54,7 +56,7 @@ func TestDieRaceMissesOrphanedStream(t *testing.T) {
 
 	// Close the session while the factory is blocked.
 	// die() snapshots an EMPTY stream map because Set() hasn't been called yet.
-	sess.Close()
+	_ = sess.Close()
 
 	// Unblock the factory. handleSyn continues:
 	//   streams.Set (adds to map — but die() already snapshotted)
@@ -80,7 +82,7 @@ func TestDieRaceMissesOrphanedStream(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		// Expected: Read blocks because the stream was orphaned by die().
 		panic("test test failed, read never finished")
-	case <-readDone:
-		t.Log("read finsihed, success")
+	case err := <-readDone:
+		t.Logf("read finished, success: %v", err)
 	}
 }

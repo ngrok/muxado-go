@@ -3,7 +3,6 @@ package muxado
 import (
 	"fmt"
 	"io"
-	"io/ioutil"
 	"net"
 	"os"
 	"testing"
@@ -48,10 +47,10 @@ func (c *fakeConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *fakeConn) SetWriteDeadline(time.Time) error { return nil }
 func (c *fakeConn) LocalAddr() net.Addr              { return nil }
 func (c *fakeConn) RemoteAddr() net.Addr             { return nil }
-func (c *fakeConn) Close() error                     { c.closed = true; c.in.Close(); return c.out.Close() }
+func (c *fakeConn) Close() error                     { c.closed = true; _ = c.in.Close(); return c.out.Close() }
 func (c *fakeConn) Read(p []byte) (int, error)       { return c.in.Read(p) }
 func (c *fakeConn) Write(p []byte) (int, error)      { return c.out.Write(p) }
-func (c *fakeConn) Discard()                         { go io.Copy(ioutil.Discard, c.in) }
+func (c *fakeConn) Discard()                         { go func() { _, _ = io.Copy(io.Discard, c.in) }() }
 
 func newFakeConnPair() (local *fakeConn, remote *fakeConn) {
 	local, remote = new(fakeConn), new(fakeConn)
@@ -75,11 +74,15 @@ func TestWrongClientParity(t *testing.T) {
 
 	// 300 is even, and only servers send even stream ids
 	f := new(frame.Data)
-	f.Pack(300, []byte{}, false, true)
+	if err := f.Pack(300, []byte{}, false, true); err != nil {
+		t.Fatal(err)
+	}
 
 	// send the frame into the session
 	fr := frame.NewFramer(remote, remote)
-	fr.WriteFrame(f)
+	// The session closes the transport on the protocol error, so the
+	// zero-length body write may fail with io.ErrClosedPipe.
+	_ = fr.WriteFrame(f)
 
 	// wait for failure
 	err, _, _ := s.Wait()
@@ -104,11 +107,15 @@ func TestWrongServerParity(t *testing.T) {
 
 	// 301 is odd, and only clients send even stream ids
 	f := new(frame.Data)
-	f.Pack(301, []byte{}, false, true)
+	if err := f.Pack(301, []byte{}, false, true); err != nil {
+		t.Fatal(err)
+	}
 
 	// send the frame into the session
 	fr := frame.NewFramer(remote, remote)
-	fr.WriteFrame(f)
+	// The session closes the transport on the protocol error, so the
+	// zero-length body write may fail with io.ErrClosedPipe.
+	_ = fr.WriteFrame(f)
 
 	// wait for failure
 	err, _, _ := s.Wait()
@@ -131,14 +138,18 @@ func TestAcceptStream(t *testing.T) {
 	remote.Discard()
 
 	s := Client(local, &Config{newStream: newFakeStream})
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	f := new(frame.Data)
-	f.Pack(300, []byte{}, false, true)
+	if err := f.Pack(300, []byte{}, false, true); err != nil {
+		t.Fatal(err)
+	}
 
 	// send the frame into the session
 	fr := frame.NewFramer(remote, remote)
-	fr.WriteFrame(f)
+	if err := fr.WriteFrame(f); err != nil {
+		t.Fatal(err)
+	}
 
 	done := make(chan int)
 	go func() {
@@ -188,8 +199,11 @@ func TestWriteAfterClose(t *testing.T) {
 			t.Errorf("Failed to open stream: %v", err)
 			return
 		}
-		stream.Write([]byte("hello local"))
-		defer sRemote.Close()
+		if _, err := stream.Write([]byte("hello local")); err != nil {
+			t.Errorf("Failed to write: %v", err)
+			return
+		}
+		defer func() { _ = sRemote.Close() }()
 
 		<-closed
 		// this write should succeed
@@ -215,7 +229,9 @@ func TestWriteAfterClose(t *testing.T) {
 	}
 
 	// tell the other side that we closed so they can write late
-	stream.Close()
+	if err := stream.Close(); err != nil {
+		t.Fatalf("Failed to close stream: %v", err)
+	}
 	closed <- 1
 
 	err, remoteErr, debug := sLocal.Wait()
