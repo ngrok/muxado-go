@@ -52,7 +52,7 @@ func (f *GoAway) Pack(lastStreamId StreamId, errCode ErrorCode, debug []byte) (e
 	if err = lastStreamId.valid(); err != nil {
 		return
 	}
-	if err = f.common.pack(TypeGoAway, goAwayFrameLength+len(debug), 0, 0); err != nil {
+	if err = f.pack(TypeGoAway, goAwayFrameLength+len(debug), 0, 0); err != nil {
 		return
 	}
 	order.PutUint32(f.body(), uint32(lastStreamId))

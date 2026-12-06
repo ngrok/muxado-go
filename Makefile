@@ -14,4 +14,4 @@ test:
 		-race -timeout 2m -covermode=atomic -coverpkg=golang.ngrok.com/muxado/v2/... -coverprofile=cover.out ./...
 
 lint:
-	golangci-lint run . --tests=false
+	golangci-lint run ./... --tests=false

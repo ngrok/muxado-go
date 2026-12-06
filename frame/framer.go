@@ -46,7 +46,7 @@ func (fr *framer) ReadFrame() (f Frame, err error) {
 	if err := fr.common.readFrom(fr.Reader); err != nil {
 		return nil, err
 	}
-	switch fr.common.ftype {
+	switch fr.ftype {
 	case TypeRst:
 		f = &fr.Rst
 		fr.Rst.common = fr.common
@@ -85,7 +85,7 @@ type debugFramer struct {
 func (fr *debugFramer) flushWriter() {
 	fr.Lock()
 	defer fr.Unlock()
-	fr.debugWr.Flush()
+	_ = fr.debugWr.Flush()
 }
 
 func (fr *debugFramer) WriteFrame(f Frame) error {
@@ -98,7 +98,7 @@ func (fr *debugFramer) WriteFrame(f Frame) error {
 	fr.Lock()
 	defer fr.Unlock()
 	// each frame knows how to write iteself to the framer
-	fmt.Fprintf(fr.debugWr, "%s\t%s\t%s\t0x%x\t%d\t0x%x\t%v\n", fr.name, "WRITE", f.Type(), f.StreamId(), f.Length(), f.Flags(), err)
+	_, _ = fmt.Fprintf(fr.debugWr, "%s\t%s\t%s\t0x%x\t%d\t0x%x\t%v\n", fr.name, "WRITE", f.Type(), f.StreamId(), f.Length(), f.Flags(), err)
 	return err
 }
 
@@ -109,9 +109,9 @@ func (fr *debugFramer) ReadFrame() (Frame, error) {
 	fr.Lock()
 	defer fr.Unlock()
 	if err == nil {
-		fmt.Fprintf(fr.debugWr, "%s\t%s\t%s\t0x%x\t%d\t0x%x\t%v\n", fr.name, "READ", f.Type(), f.StreamId(), f.Length(), f.Flags(), nil)
+		_, _ = fmt.Fprintf(fr.debugWr, "%s\t%s\t%s\t0x%x\t%d\t0x%x\t%v\n", fr.name, "READ", f.Type(), f.StreamId(), f.Length(), f.Flags(), nil)
 	} else {
-		fmt.Fprintf(fr.debugWr, "%s\t%s\t\t\t\t\t%v\n", fr.name, "READ", err)
+		_, _ = fmt.Fprintf(fr.debugWr, "%s\t%s\t\t\t\t\t%v\n", fr.name, "READ", err)
 	}
 	return f, err
 }
@@ -120,8 +120,8 @@ func (fr *debugFramer) printHeader() {
 	fr.once.Do(func() {
 		fr.Lock()
 		defer fr.Unlock()
-		fmt.Fprintf(fr.debugWr, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", "NAME", "OP", "TYPE", "STREAMID", "LENGTH", "FLAGS", "ERROR")
-		fmt.Fprintf(fr.debugWr, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", "----", "--", "----", "--------", "------", "-----", "-----")
+		_, _ = fmt.Fprintf(fr.debugWr, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", "NAME", "OP", "TYPE", "STREAMID", "LENGTH", "FLAGS", "ERROR")
+		_, _ = fmt.Fprintf(fr.debugWr, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", "----", "--", "----", "--------", "------", "-----", "-----")
 	})
 }
 

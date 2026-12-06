@@ -42,7 +42,7 @@ func (f *WndInc) Pack(streamId StreamId, inc uint32) (err error) {
 	if inc > wndIncMask || inc == 0 {
 		return fmt.Errorf("invalid window increment: %d", inc)
 	}
-	if err = f.common.pack(TypeWndInc, wndIncFrameLength, streamId, 0); err != nil {
+	if err = f.pack(TypeWndInc, wndIncFrameLength, streamId, 0); err != nil {
 		return
 	}
 	order.PutUint32(f.body(), inc)

@@ -56,7 +56,7 @@ func (f *Data) Pack(streamId StreamId, data []byte, fin bool, syn bool) (err err
 	if syn {
 		flags.Set(FlagDataSyn)
 	}
-	if err = f.common.pack(TypeData, len(data), streamId, flags); err != nil {
+	if err = f.pack(TypeData, len(data), streamId, flags); err != nil {
 		return
 	}
 	f.toWrite = data
