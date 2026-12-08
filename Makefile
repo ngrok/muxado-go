@@ -34,14 +34,16 @@ tidy:
 	) &&) true
 
 benchmarks-muxado:
-	@for pkg in $$(go list ./...); do \
-		go test -bench=$(BENCH) -run="^$$" $(BENCH_FLAGS) "$$pkg" || exit 1; \
+	@pkgs=$$(go list ./...) || exit 1; \
+	for pkg in $$pkgs; do \
+		go test '-bench=$(BENCH)' -run="^$$" $(BENCH_FLAGS) "$$pkg" || exit 1; \
 	done
 
 benchmarks-compare:
 	@cd ./benchmarks && \
-	for pkg in $$(go list ./...); do \
-		go test -bench=$(BENCH) -run="^$$" $(BENCH_FLAGS) "$$pkg" || exit 1; \
+	pkgs=$$(go list ./...) || exit 1; \
+	for pkg in $$pkgs; do \
+		go test '-bench=$(BENCH)' -run="^$$" $(BENCH_FLAGS) "$$pkg" || exit 1; \
 	done
 
 benchmarks: benchmarks-muxado benchmarks-compare

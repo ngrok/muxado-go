@@ -21,8 +21,9 @@
 // Remaining protocol differences are inherent to each library:
 //   - muxado and yamux support 0-RTT stream open; ssh requires a 1-RTT
 //     channel-open confirmation handshake.
-//   - muxado and ssh send flow-control window updates on every Read; yamux
-//     batches window updates until >= 128 KiB has been read.
+//   - muxado sends a flow-control window update on every Read; yamux batches
+//     updates until >= 128 KiB has been read; ssh batches updates until > 96 KiB
+//     (3 * 32 KiB) of its 2 MiB receive window is outstanding.
 //
 // All read, write, and echo loops use pooled 32 KiB buffers so benchmark
 // harness allocations and chunk-size differences (such as io.Discard's 8 KiB
