@@ -99,7 +99,7 @@ func TestDataFrameReadLengthLimited(t *testing.T) {
 	}
 	buf := bytes.NewBuffer(dt.serialized)
 	buf.Write([]byte("extra data that shouldn't be read"))
-	var f *Data = new(Data)
+	f := new(Data)
 	if err := f.common.readFrom(buf); err != nil {
 		t.Fatalf("failed read frame header: %v, %+v", err, dt)
 	}

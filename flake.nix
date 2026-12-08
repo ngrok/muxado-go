@@ -11,6 +11,7 @@
     {
       devShells.default = pkgs.mkShell {
         buildInputs = with pkgs; [
+          gnumake
           go_1_26
           gotools
           go-tools

@@ -33,7 +33,7 @@ func (f *Rst) writeTo(wr io.Writer) (err error) {
 }
 
 func (f *Rst) Pack(streamId StreamId, errorCode ErrorCode) (err error) {
-	if err = f.common.pack(TypeRst, rstFrameLength, streamId, 0); err != nil {
+	if err = f.pack(TypeRst, rstFrameLength, streamId, 0); err != nil {
 		return
 	}
 	order.PutUint32(f.body(), uint32(errorCode))
