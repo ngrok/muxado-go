@@ -21,3 +21,4 @@
 go.work
 
 /.direnv
+junit.xml
