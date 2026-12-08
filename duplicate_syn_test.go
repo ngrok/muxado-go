@@ -56,8 +56,9 @@ func TestDuplicateSynDoesNotOrphanStream(t *testing.T) {
 	_ = fr.WriteFrame(dup)
 
 	select {
-	case <-readDone:
+	case err := <-readDone:
 		// Reader woke (with an error) instead of leaking. Success.
+		t.Logf("parked read returned: %v", err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("Read still blocked after a duplicate SYN + teardown: stream was orphaned")
 	}

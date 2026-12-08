@@ -2,7 +2,6 @@ package muxado
 
 import (
 	"io"
-	"io/ioutil"
 	"testing"
 
 	"golang.ngrok.com/muxado/v2/frame"
@@ -36,7 +35,7 @@ func TestCloseWrite(t *testing.T) {
 			t.Errorf("Wrong data length. Got %d, expected %d", f.Length(), 10)
 			return
 		}
-		n, _ := io.Copy(ioutil.Discard, f.(*frame.Data).Reader())
+		n, _ := io.Copy(io.Discard, f.(*frame.Data).Reader())
 		if n != 10 {
 			t.Errorf("Wrong read size. Got %d, expected %d", n, 10)
 			return
@@ -54,7 +53,7 @@ func TestCloseWrite(t *testing.T) {
 
 		// io.Pipe is weird and apparently sometimes doesn't acknowledge a write completion
 		// until the next read
-		remote.Read([]byte{})
+		_, _ = remote.Read([]byte{})
 
 		close(done)
 	}()

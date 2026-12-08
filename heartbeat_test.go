@@ -59,10 +59,10 @@ func TestHeartbeatFast(t *testing.T) {
 			panic(err)
 		}
 		<-stopServerHBs
-		str.Close()
+		_ = str.Close()
 
 		<-ctx.Done()
-		sess.Close()
+		_ = sess.Close()
 	}()
 
 	clientSess := Client(client, nil)

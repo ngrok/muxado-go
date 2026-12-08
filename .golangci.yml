@@ -1,0 +1,6 @@
+version: "2"
+
+linters:
+  # Keep the standard set and also flag code that has a newer idiom.
+  enable:
+    - modernize
