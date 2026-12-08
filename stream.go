@@ -25,9 +25,9 @@ const (
 )
 
 type stream struct {
-	synOnce    uint32    // == 0 only if we should send a syn on the next data frame
-	recvWindow uint32    // remaining space in the recv buffer
-	resetOnce  sync.Once // == 1 only if we sent a reset to close this connection
+	synOnce      uint32        // == 0 only if we should send a syn on the next data frame
+	recvConsumed atomic.Uint32 // bytes read since the last WNDINC was sent
+	resetOnce    sync.Once     // == 1 only if we sent a reset to close this connection
 
 	// just for embedding purposes to avoid heap alloc, use 'window' and 'buf'
 	windowImpl condWindow
@@ -41,8 +41,10 @@ type stream struct {
 	writeDeadline  time.Time      // deadline for writes (protected by writer mutex)
 	windowSize     uint32         // max window size
 	frData         frame.Data     // data frame used in writes
+	wndIncNext     *stream        // intrusive queue link for session.wndIncHead (protected by session.wndIncMu)
 	halfCloseMutex sync.Mutex     // synchornizes access to half-close tracking state
 	closedState    uint8          // used for determining when both in/out streams are closed
+	inboundFin     atomic.Bool    // true once inbound FIN or local Close makes future WNDINC unnecessary
 }
 
 // private interface for Streams to call Sessions
@@ -50,6 +52,7 @@ type sessionPrivate interface {
 	Session
 	writeFrame(frame.Frame, time.Time) error
 	writeFrameAsync(frame.Frame) error
+	queueWndInc(*stream)
 	die(error) error
 	removeStream(frame.StreamId)
 }
@@ -62,7 +65,6 @@ func newStream(sess sessionPrivate, id frame.StreamId, windowSize uint32, fin bo
 		id:         id,
 		session:    sess,
 		windowSize: windowSize,
-		recvWindow: windowSize,
 	}
 	if !init {
 		str.synOnce = 1
@@ -85,17 +87,13 @@ func (s *stream) Write(buf []byte) (n int, err error) {
 func (s *stream) Read(buf []byte) (int, error) {
 	// read from the buffer
 	n, err := s.buf.Read(buf)
-	if n > 0 {
-		/*
-			maxWinSize := s.windowSize
-			recvWindow := atomic.AddUint32(&s.recvWindow, ^uint32(n-1))
-			if recvWindow < maxWinSize/2 {
-				if atomic.CompareAndSwapUint32(&s.recvWindow, recvWindow, maxWinSize) {
-					s.sendWindowUpdate(maxWinSize - recvWindow)
-				}
-			}
-		*/
-		s.sendWindowUpdate(uint32(n))
+	if n > 0 && !s.inboundFin.Load() {
+		// Coalesce window updates in the session writer goroutine without
+		// imposing a receive-side threshold that could deadlock peers with
+		// smaller MaxWindowSize.
+		if s.recvConsumed.Add(uint32(n)) == uint32(n) {
+			s.session.queueWndInc(s)
+		}
 	}
 	return n, err
 }
@@ -106,6 +104,7 @@ func (s *stream) Read(buf []byte) (int, error) {
 //   - If the stream receives another STREAM_DATA frame (except an empty one with a FIN)
 //     from the remote side, it will send a STREAM_RST with a CANCELED error code
 func (s *stream) Close() error {
+	s.inboundFin.Store(true)
 	_ = s.bufImpl.Close()
 	_ = s.CloseWrite()
 	s.closeWith(closeError)
@@ -159,6 +158,11 @@ func (s *stream) RemoteAddr() net.Addr {
 // session's stream interface
 // ///////////////////////////////////
 func (s *stream) handleStreamData(f *frame.Data) error {
+	// Record inbound FIN before waking Read so we skip emitting WNDINC for a
+	// peer that has already closed its write half.
+	if f.Fin() {
+		s.inboundFin.Store(true)
+	}
 	// skip writing for zero-length frames (typically for sending FIN)
 	if f.Length() > 0 {
 		// write the data into the buffer
@@ -308,16 +312,4 @@ func (s *stream) write(buf []byte, fin bool) (n int, err error) {
 
 	s.writer.Unlock()
 	return
-}
-
-// sendWindowUpdate sends a window increment frame
-// with the given increment
-func (s *stream) sendWindowUpdate(inc uint32) {
-	// send a window update
-	var wndinc frame.WndInc
-	if err := wndinc.Pack(s.id, inc); err != nil {
-		_ = s.session.die(newErr(InternalError, fmt.Errorf("failed to pack WNDINC frame: %v", err)))
-		return
-	}
-	_ = s.session.writeFrameAsync(&wndinc)
 }
