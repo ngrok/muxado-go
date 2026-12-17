@@ -1,15 +1,38 @@
 package muxado
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"golang.ngrok.com/muxado/v2/frame"
 )
+
+const (
+	transportWriteBufSize = 64 * 1024
+)
+
+var writeBufPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(nil, transportWriteBufSize)
+	},
+}
+
+// swappableWriter forwards Write calls to the *bufio.Writer borrowed from
+// writeBufPool for the duration of a single write batch. Only accessed by the
+// session's writer goroutine.
+type swappableWriter struct {
+	w *bufio.Writer
+}
+
+func (sw *swappableWriter) Write(p []byte) (int, error) {
+	return sw.w.Write(p)
+}
 
 // private interface for Sessions to call Streams
 type streamPrivate interface {
@@ -43,6 +66,7 @@ type session struct {
 
 	config      *Config            // session configuration
 	transport   io.ReadWriteCloser // multiplexing over this transport stream
+	writeTarget swappableWriter    // delegates framer writes to a pooled bufio.Writer during each batch
 	framer      frame.Framer       // framer
 	streams     *streamMap         // all active streams
 	accept      chan streamPrivate // new streams opened by the remote
@@ -54,6 +78,12 @@ type session struct {
 
 	// debug information received from the remote end via GOAWAY frame
 	remoteDebug atomic.Value
+
+	// intrusive singly-linked queue of streams with pending WNDINC credit
+	wndIncMu   sync.Mutex
+	wndIncHead *stream
+	wndIncTail *stream
+	wndIncWake chan struct{}
 }
 
 type remoteDebug struct {
@@ -78,13 +108,14 @@ func newSession(transport io.ReadWriteCloser, config *Config, isClient bool) Ses
 	config.initDefaults()
 	sess := &session{
 		transport:   transport,
-		framer:      config.NewFramer(transport, transport),
 		streams:     newStreamMap(),
 		accept:      make(chan streamPrivate, config.AcceptBacklog),
 		writeFrames: make(chan writeReq, config.writeFrameQueueDepth),
 		dead:        make(chan struct{}),
 		config:      config,
+		wndIncWake:  make(chan struct{}, 1),
 	}
+	sess.framer = config.NewFramer(transport, &sess.writeTarget)
 	sess.remoteDebug.Store(remoteDebug{})
 	if isClient {
 		sess.isLocal = sess.isClient
@@ -307,12 +338,12 @@ func (s *session) die(err error) error {
 	}
 	_ = s.GoAway(errorCode, debug, time.Now().Add(250*time.Millisecond))
 
+	// close the transport before signaling dead so Wait() callers observe a closed transport
+	_ = s.transport.Close()
+
 	// yay, we're dead
 	s.dieErr = err
 	close(s.dead)
-
-	// close the transport
-	_ = s.transport.Close()
 
 	// notify all of the streams that we're closing
 	for _, str := range s.streams.Drain() {
@@ -326,23 +357,129 @@ func (s *session) die(err error) error {
 // internal methods
 ////////////////////////////////
 
+// queueWndInc appends a stream to the writer's pending WNDINC list and wakes
+// the writer goroutine. Callers must only invoke this on a 0 -> >0 transition
+// of st.recvConsumed so each stream appears in the list at most once.
+func (s *session) queueWndInc(st *stream) {
+	s.wndIncMu.Lock()
+	st.wndIncNext = nil
+	if s.wndIncTail != nil {
+		s.wndIncTail.wndIncNext = st
+	} else {
+		s.wndIncHead = st
+	}
+	s.wndIncTail = st
+	s.wndIncMu.Unlock()
+
+	select {
+	case s.wndIncWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *session) clearPendingWndInc() {
+	s.wndIncMu.Lock()
+	head := s.wndIncHead
+	s.wndIncHead, s.wndIncTail = nil, nil
+	s.wndIncMu.Unlock()
+	for st := head; st != nil; {
+		next := st.wndIncNext
+		st.wndIncNext = nil
+		st = next
+	}
+}
+
+func (s *session) drainPendingWndInc(wndinc *frame.WndInc) error {
+	s.wndIncMu.Lock()
+	head := s.wndIncHead
+	s.wndIncHead, s.wndIncTail = nil, nil
+	s.wndIncMu.Unlock()
+
+	var err error
+	for st := head; st != nil; {
+		next := st.wndIncNext
+		st.wndIncNext = nil
+		inc := st.recvConsumed.Swap(0)
+		if err == nil && inc > 0 && !st.inboundFin.Load() {
+			if packErr := wndinc.Pack(st.id, inc); packErr != nil {
+				err = newErr(InternalError, fmt.Errorf("failed to pack WNDINC frame: %v", packErr))
+			} else {
+				err = fromFrameError(s.framer.WriteFrame(wndinc))
+			}
+		}
+		st = next
+	}
+	return err
+}
+
 func (s *session) writer() {
 	defer s.recoverPanic("writer()")
+	defer s.clearPendingWndInc()
+	var pendingErrs [64]chan error
+	var wndinc frame.WndInc
 	for {
+		var req writeReq
+		hasReq := false
 		select {
-		case req := <-s.writeFrames:
-			err := fromFrameError(s.framer.WriteFrame(req.f))
-			if req.err != nil {
-				// Note: Can never block. req.err is always pulled from the pool
-				//       of error channels that are created with a buffer of 1.
-				req.err <- err
-			}
-			if err != nil {
-				// any write error kills the session
-				_ = s.die(err)
-			}
+		case req = <-s.writeFrames:
+			hasReq = true
+		case <-s.wndIncWake:
 		case <-s.dead:
 			return
+		}
+
+		bw := writeBufPool.Get().(*bufio.Writer)
+		bw.Reset(s.transport)
+		s.writeTarget.w = bw
+
+		// Write any queued data/control frames and coalesce all pending WNDINC
+		// updates into a single buffered Flush().
+		nPending := 0
+		batchCount := 0
+		var err error
+		for {
+			if !hasReq {
+				select {
+				case req = <-s.writeFrames:
+					hasReq = true
+				default:
+				}
+			}
+			if !hasReq {
+				break
+			}
+			err = fromFrameError(s.framer.WriteFrame(req.f))
+			if req.err != nil {
+				pendingErrs[nPending] = req.err
+				nPending++
+			}
+			batchCount++
+			hasReq = false
+			if err != nil || batchCount == len(pendingErrs) {
+				break
+			}
+		}
+
+		if err == nil {
+			err = s.drainPendingWndInc(&wndinc)
+		}
+
+		if err == nil && bw.Buffered() > 0 {
+			err = fromFrameError(bw.Flush())
+		}
+
+		s.writeTarget.w = nil
+		bw.Reset(nil)
+		writeBufPool.Put(bw)
+
+		for i := range nPending {
+			pendingErrs[i] <- err
+			pendingErrs[i] = nil
+		}
+
+		if err != nil {
+			// any write error kills the session
+			_ = s.die(err)
 		}
 	}
 }

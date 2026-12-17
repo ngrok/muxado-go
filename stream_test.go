@@ -51,10 +51,6 @@ func TestCloseWrite(t *testing.T) {
 			return
 		}
 
-		// io.Pipe is weird and apparently sometimes doesn't acknowledge a write completion
-		// until the next read
-		_, _ = remote.Read([]byte{})
-
 		close(done)
 	}()
 
