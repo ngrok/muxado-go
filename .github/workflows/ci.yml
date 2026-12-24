@@ -55,3 +55,15 @@ jobs:
           report_type: test_results
           files: ./junit.xml
           disable_search: true
+
+  interop:
+    # Tests the working tree against released versions in every client and
+    # server pairing. interop/run.sh fetches the release tags itself, so a
+    # shallow checkout is enough.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: jrobsonchase/direnv-action@v0.7
+      - name: Interop with Go releases
+        run: make interop
