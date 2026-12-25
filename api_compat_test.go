@@ -40,6 +40,9 @@ func underlyingUint32[T ~uint32]() {}
 // underlyingUint8 compiles only for types whose underlying type is exactly uint8.
 func underlyingUint8[T ~uint8]() {}
 
+// apiUntypedInt takes untyped constants only: one that gains a type no longer converts.
+type apiUntypedInt int64
+
 // golang.ngrok.com/muxado/v2
 var _ muxado.ErrorCode = muxado.AcceptQueueFull
 var _ func(io.ReadWriteCloser, *muxado.Config) muxado.Session = muxado.Client
@@ -174,10 +177,8 @@ var _ frame.ErrorType = frame.ErrorFrameSize
 var _ frame.ErrorType = frame.ErrorProtocol
 var _ frame.ErrorType = frame.ErrorProtocolStream
 var _ = underlyingInt[frame.ErrorType]
-
-const _ = frame.FlagDataFin
-const _ = frame.FlagDataSyn
-
+var _ apiUntypedInt = frame.FlagDataFin
+var _ apiUntypedInt = frame.FlagDataSyn
 var _ = underlyingUint8[frame.Flags]
 var _ func(frame.Flags, frame.Flags) bool = frame.Flags.IsSet
 var _ func(*frame.Flags, frame.Flags) = (*frame.Flags).Set

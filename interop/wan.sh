@@ -23,7 +23,7 @@ sudo ip netns add "$ns"
 # leave wan.json owned by the caller, also when the test fails
 trap 'sudo ip netns del "$ns"; [ ! -e wan.json ] || sudo chown "$(id -u):$(id -g)" wan.json' EXIT
 # the netem options go in as arguments, not as part of the script
-sudo ip netns exec "$ns" sh -c '
+sudo ip netns exec "$ns" sh -ec '
 	ip link set lo up
 	ip link set lo mtu 1500
 	ip link set dev lo gso_max_segs 1

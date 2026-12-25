@@ -150,6 +150,7 @@ type apiConst struct{ name, val string }
 // and renders an assertion for every exported identifier.
 func generateAPICompat() ([]byte, error) {
 	apiImports = map[string]string{}
+	apiUntypedUsed = map[string]string{}
 	fset := token.NewFileSet()
 	imp := importer.ForCompiler(fset, "source", nil)
 	var body, stubs bytes.Buffer
@@ -172,8 +173,10 @@ func generateAPICompat() ([]byte, error) {
 			ref := q + "." + n
 			switch o := obj.(type) {
 			case *types.Const:
-				if _, ok := o.Type().(*types.Basic); ok {
-					fmt.Fprintf(&body, "const _ = %s\n", ref)
+				if b, ok := o.Type().(*types.Basic); ok && b.Info()&types.IsUntyped != 0 {
+					// an untyped constant converts to a locally defined type,
+					// a typed one doesn't, so this fails if it gains a type
+					fmt.Fprintf(&body, "var _ %s = %s\n", apiUntypedName(b), ref)
 				} else {
 					fmt.Fprintf(&body, "var _ %s = %s\n", apiType(o.Type()), ref)
 				}
@@ -225,11 +228,19 @@ func generateAPICompat() ([]byte, error) {
 					}
 					if allExported {
 						stub := "apiStub" + strings.ToUpper(q[:1]) + q[1:] + n
-						fmt.Fprintf(&stubs, "\n// %s implements exactly %s's methods, so adding one breaks the build.\ntype %s struct{}\n\n", stub, ref, stub)
+						var sb bytes.Buffer
+						fmt.Fprintf(&sb, "\n// %s implements exactly %s's methods, so adding one breaks the build.\ntype %s struct{}\n\n", stub, ref, stub)
 						for method := range u.Methods() {
-							fmt.Fprintln(&stubs, apiStubMethod(stub, method))
+							fmt.Fprintln(&sb, apiStubMethod(stub, method))
 						}
-						fmt.Fprintf(&stubs, "\nvar _ %s = %s{}\n", ref, stub)
+						fmt.Fprintf(&sb, "\nvar _ %s = %s{}\n", ref, stub)
+						// a stub naming an unexported type can't be written here;
+						// skip that one alone and keep the others
+						if apiUnexportedRef.Match(sb.Bytes()) {
+							fmt.Fprintf(&stubs, "\n// %s's method set is not pinned, a method names an unexported type.\n", ref)
+						} else {
+							stubs.Write(sb.Bytes())
+						}
 					}
 				default:
 					fmt.Fprintf(&body, "var _ %s\n", ref)
@@ -321,6 +332,14 @@ import (
 	for _, u := range us {
 		fmt.Fprintf(&out, "\n// %s compiles only for types whose underlying type is exactly %s.\nfunc %s[T ~%s]() {}\n", apiUnderlying(u), u, apiUnderlying(u), u)
 	}
+	var uts []string
+	for n := range apiUntypedUsed {
+		uts = append(uts, n)
+	}
+	sort.Strings(uts)
+	for _, n := range uts {
+		fmt.Fprintf(&out, "\n// %s takes untyped constants only: one that gains a type no longer converts.\ntype %s %s\n", n, n, apiUntypedUsed[n])
+	}
 	// An exported identifier can mention an unexported type, which this file
 	// can't name: note those lines rather than write code that won't build.
 	for line := range strings.SplitAfterSeq(body.String(), "\n") {
@@ -331,9 +350,7 @@ import (
 		}
 		out.WriteString(line)
 	}
-	if !apiUnexportedRef.Match(stubs.Bytes()) {
-		out.Write(stubs.Bytes())
-	}
+	out.Write(stubs.Bytes())
 	// == against the exact value works for any kind of constant
 	out.WriteString("\nfunc TestAPIConstantValues(t *testing.T) {\n\tfor _, c := range []struct {\n\t\tname, want string\n\t\tok         bool\n\t}{\n")
 	for _, c := range cs {
@@ -342,6 +359,27 @@ import (
 	out.WriteString("\t} {\n\t\tif !c.ok {\n\t\t\tt.Errorf(\"%s changed value, want %s\", c.name, c.want)\n\t\t}\n\t}\n}\n")
 	return format.Source(out.Bytes())
 }
+
+// apiUntyped maps an untyped constant's kind to a type defined in the
+// generated file, so typed and untyped constants are told apart.
+var apiUntyped = map[types.BasicKind][2]string{
+	types.UntypedBool:    {"apiUntypedBool", "bool"},
+	types.UntypedInt:     {"apiUntypedInt", "int64"},
+	types.UntypedRune:    {"apiUntypedRune", "rune"},
+	types.UntypedFloat:   {"apiUntypedFloat", "float64"},
+	types.UntypedComplex: {"apiUntypedComplex", "complex128"},
+	types.UntypedString:  {"apiUntypedString", "string"},
+}
+
+// apiUntypedName names the local type an untyped constant is assigned to,
+// and records it so the generated file declares it.
+func apiUntypedName(b *types.Basic) string {
+	t := apiUntyped[b.Kind()]
+	apiUntypedUsed[t[0]] = t[1]
+	return t[0]
+}
+
+var apiUntypedUsed map[string]string
 
 // apiUnexportedRef matches a reference to an unexported identifier of
 // either package.

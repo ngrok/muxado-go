@@ -312,6 +312,10 @@ func TestWAN(t *testing.T) {
 				_ = client.Close()
 				_ = server.Close()
 				time.Sleep(400 * time.Millisecond)
+				if t.Failed() {
+					// a failed run's payload count and time are wrong; save nothing
+					t.FailNow()
+				}
 				r := wanResult{Scenario: sc.name, Pairing: p.client.name + "→" + p.server.name, Ops: ops, Seconds: elapsed.Seconds(), Packets: p1 - p0, Bytes: b1 - b0, Payload: payload}
 				if len(lat) > 0 {
 					slices.Sort(lat)
