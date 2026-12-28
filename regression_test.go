@@ -214,3 +214,31 @@ func TestGoAwayLastIdIsHighestSeen(t *testing.T) {
 		t.Fatalf("GOAWAY last stream id = %d, want 5", f.lastId)
 	}
 }
+
+// A DATA frame whose stream id has the reserved top bit set is for the
+// stream without it. Before the bit was ignored, the frame missed the stream
+// map, and packing the RST for the 32-bit id failed and killed the session.
+func TestReservedStreamIdBit(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	sess := Server(local, nil)
+	defer func() { _ = sess.Close() }()
+	peer := newRawPeer(t, remote)
+
+	peer.write(dataFrame(3, frame.FlagDataSyn, []byte("a")))
+	str, err := sess.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer.write(dataFrame(0x80000003, 0, []byte("b")))
+	peer.write(dataFrame(0x80000005, 0, []byte("c")))
+
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(str, buf); err != nil || string(buf) != "ab" {
+		t.Fatalf("read %q, %v; want \"ab\"", buf, err)
+	}
+	if f := peer.nextRst(); f.streamId != 5 || f.errorCode != frame.ErrorCode(StreamClosed) {
+		t.Fatalf("got RST for 0x%x code %d, want stream 5 closed", f.streamId, f.errorCode)
+	}
+}

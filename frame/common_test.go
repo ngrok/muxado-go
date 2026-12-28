@@ -27,8 +27,9 @@ func (pt *packTest) eq(t *testing.T, c common) {
 		t.Errorf("Failed deserialization. Expected flags %x, got: %x", pt.flags, c.Flags())
 		return
 	}
-	if c.StreamId() != pt.streamId {
-		t.Errorf("Failed deserialization. Expected stream id %x, got: %x", pt.streamId, c.StreamId())
+	// the reserved top bit of the stream id is ignored when reading
+	if c.StreamId() != pt.streamId&streamMask {
+		t.Errorf("Failed deserialization. Expected stream id %x, got: %x", pt.streamId&streamMask, c.StreamId())
 		return
 	}
 }
