@@ -521,7 +521,13 @@ func (s *session) handleSyn(f *frame.Data) (err error) {
 			return newErr(InternalError, fmt.Errorf("failed to pack stream refused RST: %v", err))
 		}
 		_ = s.writeFrameAsync(rstF)
-		return
+
+		// The SYN's payload still has to be consumed to get to the next
+		// frame. A stream opened before the remote saw our GOAWAY sends its
+		// SYN with its first write, so this is the normal case, not a hostile
+		// one.
+		_, err = io.Copy(io.Discard, f.Reader())
+		return err
 	}
 
 	if s.isLocal(f.StreamId()) {

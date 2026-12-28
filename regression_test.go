@@ -1,0 +1,151 @@
+package muxado
+
+import (
+	"io"
+	"testing"
+	"time"
+
+	"golang.ngrok.com/muxado/v2/frame"
+)
+
+// rawFrame is what a rawPeer saw of a frame sent by the session under test.
+type rawFrame struct {
+	ftype     frame.Type
+	streamId  frame.StreamId
+	flags     frame.Flags
+	errorCode frame.ErrorCode // RST and GOAWAY
+	lastId    frame.StreamId  // GOAWAY
+	payload   []byte          // DATA and GOAWAY debug
+}
+
+// rawPeer drives a session from the other end of the transport one frame at
+// a time, so a test can send frames a well-behaved muxado never would.
+type rawPeer struct {
+	t      *testing.T
+	conn   *fakeConn
+	fr     frame.Framer
+	frames chan rawFrame
+	writes chan []byte
+}
+
+func newRawPeer(t *testing.T, conn *fakeConn) *rawPeer {
+	t.Helper()
+	p := &rawPeer{
+		t:      t,
+		conn:   conn,
+		fr:     frame.NewFramer(conn, conn),
+		frames: make(chan rawFrame, 64),
+		writes: make(chan []byte, 64),
+	}
+	// Everything the session writes is read in the background, so that the
+	// session never blocks on the synchronous pipe.
+	go func() {
+		defer close(p.frames)
+		for {
+			f, err := p.fr.ReadFrame()
+			if err != nil {
+				return
+			}
+			rf := rawFrame{ftype: f.Type(), streamId: f.StreamId(), flags: f.Flags()}
+			switch f := f.(type) {
+			case *frame.Rst:
+				rf.errorCode = f.ErrorCode()
+			case *frame.GoAway:
+				rf.errorCode = f.ErrorCode()
+				rf.lastId = f.LastStreamId()
+				rf.payload, err = io.ReadAll(f.Debug())
+			case *frame.Data:
+				rf.payload, err = io.ReadAll(f.Reader())
+			case *frame.Unknown:
+				_, err = io.Copy(io.Discard, f.PayloadReader())
+			}
+			if err != nil {
+				return
+			}
+			p.frames <- rf
+		}
+	}()
+	// Writes are serialized through one goroutine, in order, for the same
+	// reason.
+	go func() {
+		for b := range p.writes {
+			if _, err := conn.Write(b); err != nil {
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() { close(p.writes); _ = conn.Close() })
+	return p
+}
+
+// write sends raw bytes to the session.
+func (p *rawPeer) write(b []byte) { p.writes <- b }
+
+// header encodes a frame header.
+func header(length int, ftype frame.Type, flags frame.Flags, id uint32) []byte {
+	return []byte{
+		byte(length >> 16), byte(length >> 8), byte(length),
+		byte(ftype)<<4 | byte(flags),
+		byte(id >> 24), byte(id >> 16), byte(id >> 8), byte(id),
+	}
+}
+
+func dataFrame(id uint32, flags frame.Flags, payload []byte) []byte {
+	return append(header(len(payload), frame.TypeData, flags, id), payload...)
+}
+
+// next returns the next frame the session sent, failing the test if none
+// arrives in time.
+func (p *rawPeer) next() rawFrame {
+	p.t.Helper()
+	select {
+	case f, ok := <-p.frames:
+		if !ok {
+			p.t.Fatal("the session closed the transport")
+		}
+		return f
+	case <-time.After(5 * time.Second):
+		p.t.Fatal("timed out waiting for a frame from the session")
+	}
+	return rawFrame{}
+}
+
+// nextRst skips frames until an RST and returns it.
+func (p *rawPeer) nextRst() rawFrame {
+	p.t.Helper()
+	for {
+		if f := p.next(); f.ftype == frame.TypeRst {
+			return f
+		}
+	}
+}
+
+// A stream opened before the remote's GOAWAY sends its SYN with its first
+// write, which can arrive after the GOAWAY was sent. The SYN is refused, and
+// its payload must still be read off the transport: otherwise the session
+// parses the payload as the next frame header.
+func TestRefusedSynAfterGoAwayKeepsFraming(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	sess := Server(local, nil)
+	defer func() { _ = sess.Close() }()
+	peer := newRawPeer(t, remote)
+
+	go func() { _ = sess.(*session).GoAway(NoError, nil, time.Time{}) }()
+	if f := peer.next(); f.ftype != frame.TypeGoAway {
+		t.Fatalf("got %v, want the session's GOAWAY", f.ftype)
+	}
+
+	// The payload, read as a header, is a DATA frame for stream 0x41414141.
+	peer.write(dataFrame(3, frame.FlagDataSyn, []byte("\x00\x00\x08\x10AAAAzzzzzzzz")))
+	// A DATA frame for a stream that never existed is answered with an RST.
+	peer.write(dataFrame(5, 0, []byte("x")))
+
+	if f := peer.nextRst(); f.streamId != 3 || f.errorCode != frame.ErrorCode(StreamRefused) {
+		t.Fatalf("got RST for 0x%x code %d, want stream 3 refused", f.streamId, f.errorCode)
+	}
+	if f := peer.nextRst(); f.streamId != 5 || f.errorCode != frame.ErrorCode(StreamClosed) {
+		t.Fatalf("got RST for 0x%x code %d, want stream 5 closed: the refused SYN's payload was parsed as a frame", f.streamId, f.errorCode)
+	}
+}
