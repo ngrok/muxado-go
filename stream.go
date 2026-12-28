@@ -183,6 +183,11 @@ func (s *stream) getWriteDeadline() time.Time {
 }
 
 func (s *stream) CloseWrite() error {
+	if s.outboundClosed() {
+		// the FIN has gone out already: a second one is just noise, and
+		// would follow an RST if the stream has been reset since
+		return nil
+	}
 	_, err := s.write([]byte{}, true)
 	return err
 }

@@ -759,6 +759,38 @@ func TestCloseWriteAfterDeadlineOnDeadSession(t *testing.T) {
 	}
 }
 
+// Closing a stream twice, or after CloseWrite, sends one FIN, not one per
+// call.
+func TestRepeatedCloseSendsOneFin(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	sess := Client(local, nil)
+	defer func() { _ = sess.Close() }()
+	peer := newRawPeer(t, remote)
+
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := str.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		_ = str.Close()
+	}
+	if f := peer.next(); !f.flags.IsSet(frame.FlagDataFin) {
+		t.Fatalf("got %v with flags %d, want the FIN", f.ftype, f.flags)
+	}
+	select {
+	case f, ok := <-peer.frames:
+		if ok {
+			t.Fatalf("got %v with flags %d after the FIN, want nothing", f.ftype, f.flags)
+		}
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
 // A write that races a local Close gets a muxado error, never the transport's
 // own error about the connection the session has just closed.
 func TestWriteDuringCloseGetsSessionError(t *testing.T) {
