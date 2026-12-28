@@ -185,3 +185,32 @@ func TestLongGoAwayDebugKeepsFraming(t *testing.T) {
 		t.Fatalf("kept %d bytes of debug data, want %d", got, 0x100000)
 	}
 }
+
+// Streams send their SYN with their first write, so the remote's stream 5
+// can arrive before its stream 3. The GOAWAY that follows must still name 5
+// as the last stream handled, or the remote closes stream 5 as refused.
+func TestGoAwayLastIdIsHighestSeen(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	sess := Server(local, nil)
+	defer func() { _ = sess.Close() }()
+	peer := newRawPeer(t, remote)
+
+	peer.write(dataFrame(5, frame.FlagDataSyn, nil))
+	peer.write(dataFrame(3, frame.FlagDataSyn, nil))
+	for range 2 {
+		if _, err := sess.AcceptStream(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	go func() { _ = sess.(*session).GoAway(NoError, nil, time.Time{}) }()
+	f := peer.next()
+	if f.ftype != frame.TypeGoAway {
+		t.Fatalf("got %v, want GOAWAY", f.ftype)
+	}
+	if f.lastId != 5 {
+		t.Fatalf("GOAWAY last stream id = %d, want 5", f.lastId)
+	}
+}

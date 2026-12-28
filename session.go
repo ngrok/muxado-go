@@ -543,8 +543,14 @@ func (s *session) handleSyn(f *frame.Data) (err error) {
 		return newErr(ProtocolError, fmt.Errorf("received SYN for already-open stream id: 0x%x", f.StreamId()))
 	}
 
-	// update last remote id
-	s.remote.lastId.Store(uint32(f.StreamId()))
+	// Record the highest stream id the remote has opened, for GOAWAY. A
+	// stream sends its SYN with its first write, so a stream opened later
+	// can be first on the wire: never move the id backwards, or a GOAWAY
+	// would tell the remote that streams it already opened were refused.
+	// Only the reader stores it, so this needs no compare-and-swap.
+	if id := uint32(f.StreamId()); id > s.remote.lastId.Load() {
+		s.remote.lastId.Store(id)
+	}
 
 	// make the new stream
 	str := s.config.newStream(s, f.StreamId(), s.config.MaxWindowSize, f.Fin(), false)
