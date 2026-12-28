@@ -2,6 +2,7 @@ package muxado
 
 import (
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -278,5 +279,38 @@ func TestTimedOutWriteLeavesFrameToWriter(t *testing.T) {
 	}
 	if f := peer.next(); f.flags.IsSet(frame.FlagDataSyn) || string(f.payload) != "b" {
 		t.Fatalf("second frame has SYN %v and payload %q, want no SYN and \"b\"", f.flags.IsSet(frame.FlagDataSyn), f.payload)
+	}
+}
+
+// slowCloser is a transport whose Close takes until release is closed.
+type slowCloser struct {
+	io.ReadWriteCloser
+	release chan struct{}
+	closed  atomic.Bool
+}
+
+func (c *slowCloser) Close() error {
+	<-c.release
+	c.closed.Store(true)
+	return c.ReadWriteCloser.Close()
+}
+
+// When Wait returns, the session has closed its transport, so a caller can
+// reuse or account for the connection straight away. Closing the transport
+// is made slow, so that Wait returning first is caught every time.
+func TestTransportClosedWhenWaitReturns(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	remote.Discard()
+	defer func() { _ = remote.Close() }()
+	trans := &slowCloser{ReadWriteCloser: local, release: make(chan struct{})}
+	sess := Client(trans, nil)
+	go func() { _ = sess.Close() }()
+	time.AfterFunc(50*time.Millisecond, func() { close(trans.release) })
+
+	_, _, _ = sess.Wait()
+	if !trans.closed.Load() {
+		t.Fatal("Wait returned before the session closed its transport")
 	}
 }

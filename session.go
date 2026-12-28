@@ -341,12 +341,13 @@ func (s *session) die(err error) error {
 	}
 	_ = s.GoAway(errorCode, debug, time.Now().Add(250*time.Millisecond))
 
+	// Close the transport before signalling that the session is dead, so
+	// that a caller returning from Wait can rely on it being closed.
+	_ = s.transport.Close()
+
 	// yay, we're dead
 	s.dieErr = err
 	close(s.dead)
-
-	// close the transport
-	_ = s.transport.Close()
 
 	// notify all of the streams that we're closing
 	for _, str := range s.streams.Drain() {
