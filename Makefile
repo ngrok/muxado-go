@@ -4,7 +4,7 @@ BENCH_FLAGS ?= -benchmem
 # Directories containing independent Go modules.
 MODULE_DIRS = . ./benchmarks
 
-.PHONY: all check build test lint benchmarks benchmarks-muxado benchmarks-compare tidy
+.PHONY: all check build test lint benchmarks benchmarks-muxado benchmarks-compare tidy interop
 
 all: check
 
@@ -47,3 +47,21 @@ benchmarks-compare:
 	done
 
 benchmarks: benchmarks-muxado benchmarks-compare
+
+# The interop module tests the working tree against released versions. It is
+# not in MODULE_DIRS, so build, test, lint and tidy leave it out: it only
+# builds once interop/run.sh has exported the released version into
+# interop/old. `make interop` tests, lints and tidy-checks it instead.
+INTEROP_BASES ?= v2.1.0 v2.0.0
+
+# TestHeartbeat runs without -race: every release so far has a data race on
+# the DATA frame header when a stream closes while the session writer still
+# holds the frame, and heartbeats trip over it. Drop the exception in the PR
+# that fixes that race.
+interop:
+	@for base in $(INTEROP_BASES); do \
+		./interop/run.sh $$base -race -skip '^TestHeartbeat$$' && \
+		./interop/run.sh $$base -run '^TestHeartbeat$$' || exit 1; \
+	done
+	@echo "[lint] ./interop" && (cd ./interop && golangci-lint run .)
+	@echo "[tidy] ./interop" && (cd ./interop && go mod tidy -diff)
