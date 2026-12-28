@@ -476,8 +476,9 @@ func (s *session) handleFrame(rf frame.Frame) error {
 			return err
 		}
 
-		// discard remaining debug output
-		if _, err = io.Copy(io.Discard, &r); err != nil {
+		// discard the rest of the debug output, past the 1 MB we keep, to
+		// get to the next frame
+		if _, err = io.Copy(io.Discard, f.Debug()); err != nil {
 			return err
 		}
 

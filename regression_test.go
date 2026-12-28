@@ -94,6 +94,14 @@ func dataFrame(id uint32, flags frame.Flags, payload []byte) []byte {
 	return append(header(len(payload), frame.TypeData, flags, id), payload...)
 }
 
+func goAwayFrame(lastId uint32, code uint32, debug []byte) []byte {
+	b := header(8+len(debug), frame.TypeGoAway, 0, 0)
+	b = append(b,
+		byte(lastId>>24), byte(lastId>>16), byte(lastId>>8), byte(lastId),
+		byte(code>>24), byte(code>>16), byte(code>>8), byte(code))
+	return append(b, debug...)
+}
+
 // next returns the next frame the session sent, failing the test if none
 // arrives in time.
 func (p *rawPeer) next() rawFrame {
@@ -147,5 +155,33 @@ func TestRefusedSynAfterGoAwayKeepsFraming(t *testing.T) {
 	}
 	if f := peer.nextRst(); f.streamId != 5 || f.errorCode != frame.ErrorCode(StreamClosed) {
 		t.Fatalf("got RST for 0x%x code %d, want stream 5 closed: the refused SYN's payload was parsed as a frame", f.streamId, f.errorCode)
+	}
+}
+
+// A GOAWAY's debug data is kept up to 1 MB. Anything past that still has to
+// be read off the transport to get to the next frame.
+func TestLongGoAwayDebugKeepsFraming(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	sess := Server(local, nil)
+	defer func() { _ = sess.Close() }()
+	peer := newRawPeer(t, remote)
+
+	// The 16 bytes past the limit, read as a header, are an RST with the
+	// wrong length, which kills the session.
+	debug := make([]byte, 0x100000+16)
+	for i := range 0x100000 {
+		debug[i] = 'd'
+	}
+	peer.write(goAwayFrame(0, uint32(NoError), debug))
+	// A DATA frame for a stream that never existed is answered with an RST.
+	peer.write(dataFrame(5, 0, []byte("x")))
+
+	if f := peer.nextRst(); f.streamId != 5 || f.errorCode != frame.ErrorCode(StreamClosed) {
+		t.Fatalf("got RST for 0x%x code %d, want stream 5 closed", f.streamId, f.errorCode)
+	}
+	if got := len(sess.(*session).remoteDebug.Load().(remoteDebug).lastBytes); got != 0x100000 {
+		t.Fatalf("kept %d bytes of debug data, want %d", got, 0x100000)
 	}
 }
