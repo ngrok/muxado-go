@@ -51,7 +51,10 @@ type stream struct {
 type sessionPrivate interface {
 	Session
 	writeFrame(frame.Frame, time.Time) error
+	writeFrameQueued(f frame.Frame, dl time.Time, cancel bool) (bool, error)
 	writeFrameAsync(frame.Frame) error
+	writeFrameTry(frame.Frame) bool
+	isDead() bool
 	die(error) error
 	removeStream(frame.StreamId)
 }
@@ -105,17 +108,48 @@ func (s *stream) Read(buf []byte) (int, error) {
 }
 
 // Close closes the stream in a manner that attempts to emulate a net.Conn's Close():
-//   - It calls CloseWrite() to half-close the stream on the remote side
+//   - It calls CloseWrite() to half-close the stream on the remote side. If the
+//     write deadline passes before the FIN gets into the session's write queue,
+//     it resets the stream with STREAM_CANCELLED instead, if the queue has room.
 //   - It calls closeWith() so that all future Read/Write operations will fail
 //   - If the stream receives another STREAM_DATA frame (except an empty one with a FIN)
-//     from the remote side, it will send a STREAM_RST with a CANCELED error code
+//     from the remote side, it will send a STREAM_RST with a STREAM_CLOSED error code
 func (s *stream) Close() error {
 	_ = s.bufImpl.Close()
-	_ = s.CloseWrite()
+	if err := s.CloseWrite(); err == writeTimeout && !s.outboundClosed() {
+		// The FIN never reached the write queue before the deadline. Try
+		// an RST instead, so that the remote doesn't keep its end of the
+		// stream, and its buffer, until the session ends.
+		s.cancel()
+	}
 	s.closeWith(closeError)
 	return nil
 }
 
+// cancel resets the stream with STREAM_CANCELLED, if there is room in the
+// session's write queue for the RST. It never waits: Close must not hang on
+// a stuck transport. With the queue full the RST is dropped, which leaves
+// the remote no worse off than before Close sent one at all.
+func (s *stream) cancel() {
+	s.resetOnce.Do(func() {
+		rst := new(frame.Rst)
+		if err := rst.Pack(s.id, frame.ErrorCode(StreamCancelled)); err != nil {
+			return
+		}
+		// the writer lock keeps a Write from sending data after the RST
+		s.writer.Lock()
+		_ = s.session.writeFrameTry(rst)
+		s.writer.Unlock()
+	})
+}
+
+// outboundClosed reports whether this side's FIN has gone out, or been
+// handed to the session's writer.
+func (s *stream) outboundClosed() bool {
+	s.halfCloseMutex.Lock()
+	defer s.halfCloseMutex.Unlock()
+	return s.closedState&halfClosedOutbound != 0
+}
 func (s *stream) SetDeadline(deadline time.Time) (err error) {
 	if err = s.SetReadDeadline(deadline); err != nil {
 		return
@@ -303,13 +337,56 @@ func (s *stream) write(buf []byte, fin bool) (n int, err error) {
 		}
 
 		// write the frame
-		if err = s.session.writeFrame(s.frData, s.getWriteDeadline()); err != nil {
-			// writeFrame gives up on a timeout or when the session dies,
-			// but the session's writer may already have the frame and still
-			// be writing it out. Leave that frame to the writer and pack
-			// the next one in a new frame, so this stream never changes a
-			// frame header while it is on its way to the transport.
-			s.frData = new(frame.Data)
+		var queued bool
+		dl := s.getWriteDeadline()
+		expired := !dl.IsZero() && !time.Now().Before(dl)
+		switch {
+		case writeSize == 0 && expired:
+			// A bare FIN, after the deadline has passed. A net.Conn's
+			// Close and CloseWrite ignore the write deadline, so send the
+			// FIN if there is room in the queue for it, without waiting.
+			if s.session.writeFrameTry(s.frData) {
+				queued, err = true, nil
+				s.frData = new(frame.Data) // the writer has this one now
+			} else if s.session.isDead() {
+				queued, err = false, sessionClosed
+			} else {
+				queued, err = false, writeTimeout
+			}
+		case expired:
+			// like a net.Conn, a deadline that has passed fails the write
+			// without sending anything
+			queued, err = false, writeTimeout
+		default:
+			// Only frames that carry data are withdrawn when the write
+			// gives up: a bare FIN has no buffer to protect and no window
+			// to give back, and once queued it should still reach the
+			// remote, late or not.
+			queued, err = s.session.writeFrameQueued(s.frData, dl, writeSize > 0)
+		}
+		if err != nil {
+			if !queued {
+				// Nothing of the frame was sent, and the session's writer
+				// will never touch it: give back the window it took, and
+				// the SYN, which the next frame sent must carry instead.
+				s.window.Increment(writeSize)
+				if synFlag {
+					atomic.StoreUint32(&s.synOnce, 0)
+				}
+			} else {
+				// The writer took the frame before the write gave up, and
+				// may still be writing it out. Leave the frame to it and
+				// pack later frames in a new one, so this stream never
+				// changes a frame on its way to the transport. Its bytes
+				// are not counted, as before: the writer may still be
+				// reading them from the caller's buffer. A FIN in it does
+				// go out, so the stream is half-closed as if it had.
+				s.frData = new(frame.Data)
+				if finFlag {
+					s.window.SetError(streamClosed)
+					s.maybeRemove(halfClosedOutbound)
+				}
+			}
 			s.writer.Unlock()
 			return
 		}

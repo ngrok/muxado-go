@@ -240,24 +240,44 @@ func (s *session) removeStream(id frame.StreamId) {
 }
 
 type writeReq struct {
-	f   frame.Frame
-	err chan error
+	f frame.Frame
+	w *writeWaiter // nil for writeFrameAsync
 }
 
-var pool = make(chan chan error, 1024)
+// writeWaiter is how a writeFrame caller and the session's writer agree on
+// what happened to a frame. The writer claims the frame before writing it;
+// a caller that gives up first cancels it, and the writer then skips it, so
+// that nothing of it is sent.
+type writeWaiter struct {
+	err   chan error // the result of the write; buffered, so the writer never blocks
+	state atomic.Uint32
+}
 
-func poolGet() any {
+const (
+	writePending   = iota // queued, not yet taken by the writer
+	writeClaimed          // the writer is writing it, or has
+	writeCancelled        // the caller gave up first: the writer skips it
+)
+
+// waiterPool holds writeWaiters for reuse. A waiter goes back to the pool
+// only from whoever saw it last: the caller after reading its result or
+// after the frame never reached the writer, or the writer after skipping a
+// cancelled frame.
+var waiterPool = make(chan *writeWaiter, 1024)
+
+func getWaiter() *writeWaiter {
 	select {
-	case item := <-pool:
-		return item
+	case w := <-waiterPool:
+		w.state.Store(writePending)
+		return w
 	default:
-		return make(chan error, 1)
+		return &writeWaiter{err: make(chan error, 1)}
 	}
 }
 
-func poolPut(x any) {
+func putWaiter(w *writeWaiter) {
 	select {
-	case pool <- x.(chan error):
+	case waiterPool <- w:
 	default:
 	}
 }
@@ -289,28 +309,88 @@ func putTimer(t *time.Timer) {
 
 // writeFrame writes the given frame to the framer and returns the error from the write operation
 func (s *session) writeFrame(f frame.Frame, dl time.Time) error {
+	_, err := s.writeFrameQueued(f, dl, false)
+	return err
+}
+
+// writeFrameQueued is writeFrame, and also reports whether the frame may
+// have been sent. With queued false, nothing of the frame was sent and the
+// writer will never touch it: the caller may reuse the frame and its
+// payload. With queued true and an error, the frame may still go out, so
+// the caller must neither change nor reuse the frame or its payload.
+//
+// With cancel set, a caller that gives up while the frame still waits in
+// the queue withdraws it, and it is never sent. Without it, a frame that
+// reached the queue is always written, as frames always were: GOAWAY, RST
+// and a stream's bare FIN must reach the remote even if late.
+func (s *session) writeFrameQueued(f frame.Frame, dl time.Time, cancel bool) (queued bool, err error) {
 	var timeout <-chan time.Time
 	if !dl.IsZero() {
 		t := getTimer(time.Until(dl))
 		defer putTimer(t)
 		timeout = t.C
 	}
-	req := writeReq{f: f, err: poolGet().(chan error)}
+	w := getWaiter()
 	select {
-	case s.writeFrames <- req:
+	case s.writeFrames <- writeReq{f: f, w: w}:
 	case <-s.dead:
-		return sessionClosed
+		putWaiter(w)
+		return false, sessionClosed
 	case <-timeout:
-		return writeTimeout
+		putWaiter(w)
+		return false, writeTimeout
 	}
 	select {
-	case err := <-req.err:
-		poolPut(req.err)
-		return err
+	case err := <-w.err:
+		putWaiter(w)
+		return true, err
 	case <-timeout:
-		return writeTimeout
+		err = writeTimeout
 	case <-s.dead:
-		return sessionClosed
+		err = sessionClosed
+	}
+	if cancel && w.state.CompareAndSwap(writePending, writeCancelled) {
+		// the writer hadn't got to it, and now never will; it returns w to
+		// the pool when it skips the frame (or drops it if the session
+		// died)
+		return false, err
+	}
+	// The writer has it, or will. It may have finished just as we gave up:
+	// then report what happened to the frame, not the timeout.
+	select {
+	case werr := <-w.err:
+		putWaiter(w)
+		return true, werr
+	default:
+	}
+	// Still being written: its result arrives on w.err, which nobody reads.
+	return true, err
+}
+
+// isDead reports whether the session has died.
+func (s *session) isDead() bool {
+	select {
+	case <-s.dead:
+		return true
+	default:
+		return false
+	}
+}
+
+// writeFrameTry queues a frame for the writer if there is room, without
+// waiting, and reports whether it did.
+func (s *session) writeFrameTry(f frame.Frame) bool {
+	select {
+	case <-s.dead:
+		// nobody would ever write it
+		return false
+	default:
+	}
+	select {
+	case s.writeFrames <- writeReq{f: f}:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -368,6 +448,11 @@ func (s *session) writer() {
 	for {
 		select {
 		case req := <-s.writeFrames:
+			if req.w != nil && !req.w.state.CompareAndSwap(writePending, writeClaimed) {
+				// its caller gave up before we got to it: send nothing
+				putWaiter(req.w)
+				continue
+			}
 			err := fromFrameError(s.framer.WriteFrame(req.f))
 			if err != nil && s.closing.Load() {
 				// The session closed its transport under this write. Report
@@ -375,10 +460,9 @@ func (s *session) writer() {
 				// the transport's error about a connection it closed itself.
 				err = sessionClosed
 			}
-			if req.err != nil {
-				// Note: Can never block. req.err is always pulled from the pool
-				//       of error channels that are created with a buffer of 1.
-				req.err <- err
+			if req.w != nil {
+				// Can never block: the channel has room for one result.
+				req.w.err <- err
 			}
 			if err != nil {
 				// any write error kills the session

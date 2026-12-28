@@ -1,7 +1,9 @@
 package muxado
 
 import (
+	"bufio"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -247,18 +249,39 @@ func TestReservedStreamIdBit(t *testing.T) {
 	}
 }
 
+// gatedConn holds every Write until open is closed, and closes entered when
+// the first Write arrives, so a test knows the session's writer is busy.
+type gatedConn struct {
+	*fakeConn
+	entered   chan struct{}
+	open      chan struct{}
+	enterOnce sync.Once
+}
+
+func newGatedConn(c *fakeConn) *gatedConn {
+	return &gatedConn{fakeConn: c, entered: make(chan struct{}), open: make(chan struct{})}
+}
+
+func (c *gatedConn) Write(p []byte) (int, error) {
+	c.enterOnce.Do(func() { close(c.entered) })
+	<-c.open
+	return c.fakeConn.Write(p)
+}
+
 // A Write that times out after the session's writer has taken its frame
-// leaves that frame with the writer, which writes it out later. The next
-// Write must not pack its frame into the same frame struct: that changed the
-// header of a frame on its way to the transport, a data race that sent the
-// first frame without its SYN and with the second Write's payload. (Both
-// Writes report an error although their bytes still go out; a later change
-// to the write path counts them.)
+// leaves that frame with the writer, which writes it out later; the Write
+// must not count it, since the writer may still be reading the caller's
+// buffer. The next Write must not pack its frame into the same frame
+// struct: that changed the header of a frame on its way to the transport, a
+// data race that sent the first frame without its SYN and with the next
+// Write's payload. A Write that times out while its frame is still waiting
+// in the queue sends nothing at all.
 func TestTimedOutWriteLeavesFrameToWriter(t *testing.T) {
 	t.Parallel()
 
 	local, remote := newFakeConnPair()
-	sess := Client(local, nil)
+	gate := newGatedConn(local)
+	sess := Client(gate, nil)
 	defer func() { _ = sess.Close() }()
 
 	str, err := sess.OpenStream()
@@ -266,22 +289,211 @@ func TestTimedOutWriteLeavesFrameToWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Nothing reads the transport yet, so the writer blocks writing the
-	// first frame, and both Writes time out.
-	for _, b := range []string{"a", "b"} {
-		_ = str.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
-		if _, err := str.Write([]byte(b)); err == nil {
-			t.Fatalf("Write(%q) did not time out", b)
+	// The writer takes "a" and blocks on the transport; the Write gives
+	// up at its deadline with the frame still being written.
+	_ = str.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	wrote := make(chan error, 1)
+	go func() {
+		n, err := str.Write([]byte("a"))
+		if err == nil || n != 0 {
+			err = fmt.Errorf("Write(\"a\") = %d, %v; want 0 and a timeout", n, err)
+		} else {
+			err = nil
 		}
+		wrote <- err
+	}()
+	select {
+	case <-gate.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the writer never took the first frame")
 	}
+	if err := <-wrote; err != nil {
+		t.Fatal(err)
+	}
+
+	// "b" waits in the queue behind it, and is withdrawn at its deadline.
+	_ = str.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
+	if n, err := str.Write([]byte("b")); err == nil || n != 0 {
+		t.Fatalf("Write(\"b\") = %d, %v; want 0 and a timeout", n, err)
+	}
+
+	_ = str.SetWriteDeadline(time.Time{})
+	written := make(chan error, 1)
+	go func() {
+		_, err := str.Write([]byte("c"))
+		written <- err
+	}()
+	close(gate.open)
 
 	peer := newRawPeer(t, remote)
 	f := peer.next()
 	if !f.flags.IsSet(frame.FlagDataSyn) || string(f.payload) != "a" {
 		t.Fatalf("first frame has SYN %v and payload %q, want SYN and \"a\"", f.flags.IsSet(frame.FlagDataSyn), f.payload)
 	}
-	if f := peer.next(); f.flags.IsSet(frame.FlagDataSyn) || string(f.payload) != "b" {
-		t.Fatalf("second frame has SYN %v and payload %q, want no SYN and \"b\"", f.flags.IsSet(frame.FlagDataSyn), f.payload)
+	if f := peer.next(); f.flags.IsSet(frame.FlagDataSyn) || string(f.payload) != "c" {
+		t.Fatalf("second frame has SYN %v and payload %q, want no SYN and \"c\": the withdrawn \"b\" must not be sent", f.flags.IsSet(frame.FlagDataSyn), f.payload)
+	}
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// bufio.Writer, like other buffered writers in the standard library, moves
+// unwritten bytes to the front of its buffer after a short Write. If a
+// timed-out Write counted bytes the session's writer had not yet sent, that
+// move would overwrite them, and the wire would carry the wrong bytes.
+func TestTimedOutWriteThroughBufio(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	sess := Client(local, &Config{MaxWindowSize: 2})
+	defer func() { _ = sess.Close() }()
+
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = str.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
+	bw := bufio.NewWriterSize(str, 16)
+	_, _ = bw.WriteString("ABCD")
+	if err := bw.Flush(); err == nil {
+		t.Fatal("Flush did not time out")
+	}
+
+	// Whether the first frame was withdrawn or is still on its way
+	// depends on timing; either way the wire must never carry "CD" first.
+	peer := newRawPeer(t, remote)
+	select {
+	case f, ok := <-peer.frames:
+		if ok && string(f.payload) != "AB" {
+			t.Fatalf("first frame carries %q, want \"AB\"", f.payload)
+		}
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// A Write whose deadline has already passed fails without sending anything,
+// as a net.Conn's does. It used to send its data about half the time.
+func TestWriteAfterDeadlineSendsNothing(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	sess := Client(local, nil)
+	defer func() { _ = sess.Close() }()
+	peer := newRawPeer(t, remote)
+
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		_ = str.SetWriteDeadline(time.Now().Add(-time.Second))
+		if n, err := str.Write([]byte("x")); err == nil || n != 0 {
+			t.Fatalf("Write = %d, %v; want 0 and a timeout", n, err)
+		}
+	}
+	_ = str.SetWriteDeadline(time.Time{})
+	if _, err := str.Write([]byte("y")); err != nil {
+		t.Fatal(err)
+	}
+	if f := peer.next(); !f.flags.IsSet(frame.FlagDataSyn) || string(f.payload) != "y" {
+		t.Fatalf("first frame has SYN %v and payload %q, want SYN and \"y\"", f.flags.IsSet(frame.FlagDataSyn), f.payload)
+	}
+}
+
+// Close after the write deadline has passed still sends its FIN, as a
+// net.Conn's Close ignores the write deadline. It used to send the FIN or
+// nothing at random, and with nothing the remote kept its end of the stream
+// until the session ended.
+func TestCloseAfterDeadlineSendsFin(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	sess := Client(local, &Config{MaxWindowSize: 4})
+	defer func() { _ = sess.Close() }()
+	peer := newRawPeer(t, remote)
+
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first 4 bytes go out; the Write then waits for window, which the
+	// remote never grants, until its deadline.
+	_ = str.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+	if n, err := str.Write([]byte("ABCDEFGH")); err == nil || n != 4 {
+		t.Fatalf("Write = %d, %v; want 4 and a timeout", n, err)
+	}
+	for range 20 {
+		_ = str.Close()
+	}
+
+	if f := peer.next(); string(f.payload) != "ABCD" {
+		t.Fatalf("first frame carries %q, want \"ABCD\"", f.payload)
+	}
+	if f := peer.next(); f.ftype != frame.TypeData || !f.flags.IsSet(frame.FlagDataFin) {
+		t.Fatalf("got %v with flags %d, want the FIN", f.ftype, f.flags)
+	}
+}
+
+// A Write that times out before its frame reaches the session's writer sent
+// nothing: it reports 0 bytes, and gives back the SYN and the window it took,
+// so that the stream's next frame still opens it on the remote. It used to
+// keep the SYN spent, and the remote reset the stream as unknown.
+func TestUnqueuedWriteKeepsSynAndWindow(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	sess := Client(local, nil)
+	defer func() { _ = sess.Close() }()
+	s := sess.(*session)
+
+	// Nothing reads the transport yet: the writer blocks on the first
+	// frame and the rest fill its queue.
+	for i := range cap(s.writeFrames) + 1 {
+		var f frame.WndInc
+		if err := f.Pack(frame.StreamId(1001+2*i), 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.writeFrameAsync(&f); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = str.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
+	if n, err := str.Write([]byte("a")); err == nil || n != 0 {
+		t.Fatalf("Write = %d, %v; want 0 and a timeout", n, err)
+	}
+	st := str.(*stream)
+	st.windowImpl.mu.Lock()
+	window := st.windowImpl.val
+	st.windowImpl.mu.Unlock()
+	if window != int(st.windowSize) {
+		t.Fatalf("send window is %d after a Write that sent nothing, want %d", window, st.windowSize)
+	}
+
+	_ = str.SetWriteDeadline(time.Time{})
+	written := make(chan error, 1)
+	go func() {
+		_, err := str.Write([]byte("b"))
+		written <- err
+	}()
+	peer := newRawPeer(t, remote)
+	for {
+		f := peer.next()
+		if f.ftype != frame.TypeData {
+			continue
+		}
+		if !f.flags.IsSet(frame.FlagDataSyn) || string(f.payload) != "b" {
+			t.Fatalf("first DATA frame has SYN %v and payload %q, want SYN and \"b\"", f.flags.IsSet(frame.FlagDataSyn), f.payload)
+		}
+		break
+	}
+	if err := <-written; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -378,6 +590,172 @@ func TestConcurrentFirstWritesSendSynFirst(t *testing.T) {
 			}
 		}
 		_ = sess.Close()
+	}
+}
+
+// Close never waits for room in a full write queue to reset a stream whose
+// FIN it couldn't hand over: on a stuck transport it would hang until the
+// session died. The RST is dropped instead.
+func TestCloseAfterDeadlineDoesNotHangOnFullQueue(t *testing.T) {
+	t.Parallel()
+
+	local, _ := newFakeConnPair() // nothing ever reads the transport
+	sess := Client(local, nil)
+	defer func() { _ = sess.Close() }()
+	s := sess.(*session)
+
+	// the writer blocks on the first frame and the rest fill its queue
+	for i := range cap(s.writeFrames) + 1 {
+		var f frame.WndInc
+		if err := f.Pack(frame.StreamId(1001+2*i), 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.writeFrameAsync(&f); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = str.SetDeadline(time.Now().Add(-time.Second))
+	closed := make(chan struct{})
+	go func() { _ = str.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close hung on a full write queue")
+	}
+}
+
+// When Close's FIN reached the session's write queue before the deadline
+// passed, the FIN goes out, so Close must not also reset the stream: the
+// remote would read a complete stream as reset.
+func TestCloseDoesNotResetAfterFinTaken(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	sess := Client(local, nil)
+	defer func() { _ = sess.Close() }()
+
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Nothing reads the transport yet: the writer takes the FIN and blocks
+	// writing it until after the deadline.
+	_ = str.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+	_ = str.Close()
+
+	peer := newRawPeer(t, remote)
+	if f := peer.next(); f.ftype != frame.TypeData || !f.flags.IsSet(frame.FlagDataFin) {
+		t.Fatalf("got %v with flags %d, want the FIN", f.ftype, f.flags)
+	}
+	select {
+	case f, ok := <-peer.frames:
+		if ok {
+			t.Fatalf("got %v for 0x%x after the FIN, want nothing", f.ftype, f.streamId)
+		}
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// fillWriteQueue blocks the session's writer on the gated transport and
+// leaves exactly one free slot in its queue.
+func fillWriteQueue(t *testing.T, s *session, gate *gatedConn) {
+	t.Helper()
+	for i := range cap(s.writeFrames) {
+		var f frame.WndInc
+		if err := f.Pack(frame.StreamId(1001+2*i), 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.writeFrameAsync(&f); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			<-gate.entered // the writer holds the first frame from here on
+		}
+	}
+}
+
+// A GOAWAY that reached the write queue is written even if GoAway's
+// deadline passes first: the remote must learn that this side refuses new
+// streams. Only stream data is withdrawn when its write gives up.
+func TestQueuedGoAwayIsSentAfterDeadline(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	gate := newGatedConn(local)
+	sess := Client(gate, nil)
+	defer func() { _ = sess.Close() }()
+	fillWriteQueue(t, sess.(*session), gate)
+
+	if err := sess.(*session).GoAway(NoError, []byte("drain"), time.Now().Add(50*time.Millisecond)); err == nil {
+		t.Fatal("GoAway did not time out with the writer blocked")
+	}
+	close(gate.open)
+	peer := newRawPeer(t, remote)
+	for {
+		if f := peer.next(); f.ftype == frame.TypeGoAway {
+			if string(f.payload) != "drain" {
+				t.Fatalf("GOAWAY debug %q", f.payload)
+			}
+			return
+		}
+	}
+}
+
+// Likewise a stream's bare FIN that reached the write queue is written even
+// if the deadline passes first, so the remote learns that the stream ended.
+func TestQueuedFinIsSentAfterDeadline(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	gate := newGatedConn(local)
+	sess := Client(gate, nil)
+	defer func() { _ = sess.Close() }()
+	fillWriteQueue(t, sess.(*session), gate)
+
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = str.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+	_ = str.Close()
+	close(gate.open)
+
+	peer := newRawPeer(t, remote)
+	for {
+		f := peer.next()
+		if f.ftype == frame.TypeRst {
+			t.Fatalf("got RST for 0x%x, want the FIN", f.streamId)
+		}
+		if f.ftype == frame.TypeData && f.streamId == frame.StreamId(str.Id()) {
+			if !f.flags.IsSet(frame.FlagDataFin) || !f.flags.IsSet(frame.FlagDataSyn) {
+				t.Fatalf("stream's frame has flags %d, want SYN|FIN", f.flags)
+			}
+			return
+		}
+	}
+}
+
+// CloseWrite on a dead session reports that, even with an expired deadline,
+// rather than claiming to have queued a FIN that nobody will write.
+func TestCloseWriteAfterDeadlineOnDeadSession(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	remote.Discard()
+	sess := Client(local, nil)
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sess.Close()
+	_ = str.SetWriteDeadline(time.Now().Add(-time.Second))
+	if err := str.CloseWrite(); err != sessionClosed {
+		t.Fatalf("CloseWrite = %v, want %v", err, sessionClosed)
 	}
 }
 
