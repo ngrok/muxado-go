@@ -242,3 +242,41 @@ func TestReservedStreamIdBit(t *testing.T) {
 		t.Fatalf("got RST for 0x%x code %d, want stream 5 closed", f.streamId, f.errorCode)
 	}
 }
+
+// A Write that times out after the session's writer has taken its frame
+// leaves that frame with the writer, which writes it out later. The next
+// Write must not pack its frame into the same frame struct: that changed the
+// header of a frame on its way to the transport, a data race that sent the
+// first frame without its SYN and with the second Write's payload. (Both
+// Writes report an error although their bytes still go out; a later change
+// to the write path counts them.)
+func TestTimedOutWriteLeavesFrameToWriter(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	sess := Client(local, nil)
+	defer func() { _ = sess.Close() }()
+
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Nothing reads the transport yet, so the writer blocks writing the
+	// first frame, and both Writes time out.
+	for _, b := range []string{"a", "b"} {
+		_ = str.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
+		if _, err := str.Write([]byte(b)); err == nil {
+			t.Fatalf("Write(%q) did not time out", b)
+		}
+	}
+
+	peer := newRawPeer(t, remote)
+	f := peer.next()
+	if !f.flags.IsSet(frame.FlagDataSyn) || string(f.payload) != "a" {
+		t.Fatalf("first frame has SYN %v and payload %q, want SYN and \"a\"", f.flags.IsSet(frame.FlagDataSyn), f.payload)
+	}
+	if f := peer.next(); f.flags.IsSet(frame.FlagDataSyn) || string(f.payload) != "b" {
+		t.Fatalf("second frame has SYN %v and payload %q, want no SYN and \"b\"", f.flags.IsSet(frame.FlagDataSyn), f.payload)
+	}
+}
