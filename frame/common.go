@@ -157,7 +157,8 @@ func (f *common) String() string {
 		"FRAME [TYPE: %s | LENGTH: %d | STREAMID: %x | FLAGS: %d",
 		f.Type(), f.Length(), f.StreamId(), f.Flags())
 	if f.Type() != TypeData && f.Type() != TypeGoAway {
-		s += fmt.Sprintf(" | BODY: %x", f.body()[:f.Length()])
+		// only the fixed-size body is held in the frame
+		s += fmt.Sprintf(" | BODY: %x", f.body()[:min(f.Length(), maxFixedBodySize)])
 	}
 	s += "]"
 	return s
