@@ -39,6 +39,7 @@ type halfState struct {
 // - It offers no customization of settings like window size/ping time
 type session struct {
 	dieOnce atomic.Bool // guarantees only one die() call proceeds
+	closing atomic.Bool // set just before die() closes the transport
 	local   halfState   // client state
 	remote  halfState   // server state
 
@@ -343,6 +344,7 @@ func (s *session) die(err error) error {
 
 	// Close the transport before signalling that the session is dead, so
 	// that a caller returning from Wait can rely on it being closed.
+	s.closing.Store(true)
 	_ = s.transport.Close()
 
 	// yay, we're dead
@@ -367,6 +369,12 @@ func (s *session) writer() {
 		select {
 		case req := <-s.writeFrames:
 			err := fromFrameError(s.framer.WriteFrame(req.f))
+			if err != nil && s.closing.Load() {
+				// The session closed its transport under this write. Report
+				// that, as a write that found the session dead would, and not
+				// the transport's error about a connection it closed itself.
+				err = sessionClosed
+			}
 			if req.err != nil {
 				// Note: Can never block. req.err is always pulled from the pool
 				//       of error channels that are created with a buffer of 1.

@@ -1,7 +1,10 @@
 package muxado
 
 import (
+	"errors"
 	"io"
+	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -312,5 +315,101 @@ func TestTransportClosedWhenWaitReturns(t *testing.T) {
 	_, _, _ = sess.Wait()
 	if !trans.closed.Load() {
 		t.Fatal("Wait returned before the session closed its transport")
+	}
+}
+
+// A write that races a local Close gets a muxado error, never the transport's
+// own error about the connection the session has just closed.
+func TestWriteDuringCloseGetsSessionError(t *testing.T) {
+	t.Parallel()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			srv := Server(c, nil)
+			go func() {
+				for {
+					str, err := srv.Accept()
+					if err != nil {
+						return
+					}
+					go func() { _, _ = io.Copy(io.Discard, str) }()
+				}
+			}()
+		}
+	}()
+
+	buf := make([]byte, 1024)
+	for round := range 100 {
+		c, err := net.Dial("tcp", l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess := Client(c, nil)
+		var wg sync.WaitGroup
+		errs := make(chan error, 4)
+		for range 4 {
+			wg.Go(func() {
+				str, err := sess.OpenStream()
+				if err != nil {
+					errs <- err
+					return
+				}
+				for {
+					if _, err := str.Write(buf); err != nil {
+						errs <- err
+						return
+					}
+				}
+			})
+		}
+		time.Sleep(2 * time.Millisecond)
+		_ = sess.Close()
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if code, _ := GetError(err); code != SessionClosed && code != RemoteGoneAway {
+				t.Fatalf("round %d: write during Close returned %q, not SessionClosed or RemoteGoneAway", round, err)
+			}
+		}
+	}
+}
+
+// failingConn fails every Write with err, and blocks Read until Close.
+type failingConn struct {
+	err    error
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *failingConn) Read([]byte) (int, error)  { <-c.closed; return 0, io.EOF }
+func (c *failingConn) Write([]byte) (int, error) { return 0, c.err }
+func (c *failingConn) Close() error              { c.once.Do(func() { close(c.closed) }); return nil }
+
+// A write that fails before anything closed the session still reports its
+// own error, and the session dies with it: only a failure the session caused
+// by closing its transport is reported as SessionClosed.
+func TestWriteFailureBeforeCloseIsReported(t *testing.T) {
+	t.Parallel()
+
+	errReset := errors.New("connection reset by peer")
+	sess := Client(&failingConn{err: errReset, closed: make(chan struct{})}, nil)
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := str.Write([]byte("hello")); !errors.Is(err, errReset) {
+		t.Fatalf("Write returned %v, want the transport's error", err)
+	}
+	if err, _, _ := sess.Wait(); !errors.Is(err, errReset) {
+		t.Fatalf("Wait returned %v, want the transport's error", err)
 	}
 }
