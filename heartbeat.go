@@ -3,7 +3,7 @@ package muxado
 import (
 	"encoding/binary"
 	"io"
-	"math/rand"
+	"math/rand/v2"
 	"net"
 	"sync/atomic"
 	"time"
@@ -158,9 +158,6 @@ func (h *Heartbeat) getDurations() (time.Duration, time.Duration) {
 }
 
 func (h *Heartbeat) requester(mark chan time.Duration) {
-	// make random number generator
-	r := rand.New(rand.NewSource(time.Now().Unix()))
-
 	// open a new stream for the heartbeat
 	stream, err := h.OpenTypedStream(h.config.Type)
 	if err != nil {
@@ -187,7 +184,7 @@ func (h *Heartbeat) requester(mark chan time.Duration) {
 
 		start := time.Now()
 		// assign a new random value to echo
-		id := uint32(r.Int31())
+		id := uint32(rand.Int32())
 		if err := binary.Write(stream, binary.BigEndian, id); err != nil {
 			return
 		}
