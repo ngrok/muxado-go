@@ -42,8 +42,10 @@ func (f *Data) writeTo(wr io.Writer) (err error) {
 	if err = f.common.writeTo(wr, 0); err != nil {
 		return err
 	}
-	if _, err = wr.Write(f.toWrite); err != nil {
-		return err
+	if len(f.toWrite) > 0 {
+		if _, err = wr.Write(f.toWrite); err != nil {
+			return err
+		}
 	}
 	return
 }
