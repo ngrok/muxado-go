@@ -2,7 +2,9 @@ package muxado
 
 import (
 	"io"
+	"net"
 	"testing"
+	"time"
 
 	"golang.ngrok.com/muxado/v2/frame"
 )
@@ -269,3 +271,45 @@ func TestRemoveAfterHalfClose(t *testing.T) {
 func TestDataAfterFin(t *testing.T) {
 }
 */
+
+// A stream whose first frame carries SYN|FIN (the opener has nothing to send)
+// is only half-closed: the accepting side must still be able to write its
+// response.
+func TestAcceptorCanWriteAfterSynFin(t *testing.T) {
+	t.Parallel()
+
+	c, s := net.Pipe()
+	client, server := Client(c, nil), Server(s, nil)
+	defer func() { _ = client.Close() }()
+	defer func() { _ = server.Close() }()
+
+	str, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// nothing has been written yet, so this sends one DATA frame with SYN|FIN
+	if err := str.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+
+	errc := make(chan error, 1)
+	go func() {
+		sstr, err := server.AcceptStream()
+		if err != nil {
+			errc <- err
+			return
+		}
+		_, err = sstr.Write([]byte("response"))
+		_ = sstr.Close()
+		errc <- err
+	}()
+
+	_ = str.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got, err := io.ReadAll(str)
+	if err := <-errc; err != nil {
+		t.Fatalf("acceptor Write on a stream opened with SYN|FIN: %v", err)
+	}
+	if err != nil || string(got) != "response" {
+		t.Fatalf("opener read %q, %v; want %q", got, err, "response")
+	}
+}
