@@ -2,6 +2,7 @@ package muxado
 
 import (
 	"errors"
+	"os"
 
 	"golang.ngrok.com/muxado/v2/frame"
 )
@@ -62,6 +63,23 @@ func (e *muxadoError) Error() string {
 		return e.error.Error()
 	}
 	return "<nil>"
+}
+
+// Is reports a write timeout as os.ErrDeadlineExceeded, which is what a
+// net.Conn returns when a deadline passes, and what a stream's Read returns.
+func (e *muxadoError) Is(target error) bool {
+	return target == os.ErrDeadlineExceeded && e.ErrorCode == WriteTimeout
+}
+
+// Timeout reports whether the error is a write timeout. With Temporary, it
+// makes a muxado error a net.Error.
+func (e *muxadoError) Timeout() bool {
+	return e.ErrorCode == WriteTimeout
+}
+
+// Temporary reports the same as Timeout, as os.ErrDeadlineExceeded does.
+func (e *muxadoError) Temporary() bool {
+	return e.Timeout()
 }
 
 func newErr(code ErrorCode, err error) error {

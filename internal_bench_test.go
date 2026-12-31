@@ -116,6 +116,20 @@ func BenchmarkInboundBuffer(b *testing.B) {
 	})
 }
 
+// Decrement takes up to dec from the window, waiting for as long as it takes
+// for some to be available. Streams wait through tryDecrement instead, so that
+// they can wait on their deadline too; this is only for the benchmark below.
+// Only one goroutine may wait at a time: the ready channel has one slot.
+func (w *condWindow) Decrement(dec int) (int, error) {
+	for {
+		got, ready, err := w.tryDecrement(dec)
+		if err != nil || got > 0 || dec == 0 {
+			return got, err
+		}
+		<-ready
+	}
+}
+
 func BenchmarkCondWindow(b *testing.B) {
 	b.Run("op=DecInc", func(b *testing.B) {
 		b.ReportAllocs()

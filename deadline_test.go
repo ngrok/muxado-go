@@ -1,8 +1,10 @@
 package muxado
 
 import (
+	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -28,6 +30,13 @@ func TestWriteDeadlineExpires(t *testing.T) {
 		_, err = str.Write([]byte("hello"))
 		if code, _ := GetError(err); code != WriteTimeout {
 			t.Fatalf("write %d: got %v, want a write timeout", i, err)
+		}
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("write %d: got %v, want it to be os.ErrDeadlineExceeded", i, err)
+		}
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("write %d: got %v, want a net.Error that is a timeout", i, err)
 		}
 		if now := time.Now(); now.Before(deadline) || now.Sub(deadline) > 5*time.Second {
 			t.Fatalf("write %d: timed out %v after its deadline", i, now.Sub(deadline))
