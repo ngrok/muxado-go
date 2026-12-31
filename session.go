@@ -39,6 +39,7 @@ type halfState struct {
 // - It offers no customization of settings like window size/ping time
 type session struct {
 	dieOnce atomic.Bool // guarantees only one die() call proceeds
+	closing atomic.Bool // set just before die() closes the transport
 	local   halfState   // client state
 	remote  halfState   // server state
 
@@ -341,12 +342,14 @@ func (s *session) die(err error) error {
 	}
 	_ = s.GoAway(errorCode, debug, time.Now().Add(250*time.Millisecond))
 
+	// Close the transport before signalling that the session is dead, so
+	// that a caller returning from Wait can rely on it being closed.
+	s.closing.Store(true)
+	_ = s.transport.Close()
+
 	// yay, we're dead
 	s.dieErr = err
 	close(s.dead)
-
-	// close the transport
-	_ = s.transport.Close()
 
 	// notify all of the streams that we're closing
 	for _, str := range s.streams.Drain() {
@@ -366,6 +369,12 @@ func (s *session) writer() {
 		select {
 		case req := <-s.writeFrames:
 			err := fromFrameError(s.framer.WriteFrame(req.f))
+			if err != nil && s.closing.Load() {
+				// The session closed its transport under this write. Report
+				// that, as a write that found the session dead would, and not
+				// the transport's error about a connection it closed itself.
+				err = sessionClosed
+			}
 			if req.err != nil {
 				// Note: Can never block. req.err is always pulled from the pool
 				//       of error channels that are created with a buffer of 1.
@@ -476,8 +485,9 @@ func (s *session) handleFrame(rf frame.Frame) error {
 			return err
 		}
 
-		// discard remaining debug output
-		if _, err = io.Copy(io.Discard, &r); err != nil {
+		// discard the rest of the debug output, past the 1 MB we keep, to
+		// get to the next frame
+		if _, err = io.Copy(io.Discard, f.Debug()); err != nil {
 			return err
 		}
 
@@ -521,7 +531,13 @@ func (s *session) handleSyn(f *frame.Data) (err error) {
 			return newErr(InternalError, fmt.Errorf("failed to pack stream refused RST: %v", err))
 		}
 		_ = s.writeFrameAsync(rstF)
-		return
+
+		// The SYN's payload still has to be consumed to get to the next
+		// frame. A stream opened before the remote saw our GOAWAY sends its
+		// SYN with its first write, so this is the normal case, not a hostile
+		// one.
+		_, err = io.Copy(io.Discard, f.Reader())
+		return err
 	}
 
 	if s.isLocal(f.StreamId()) {
@@ -536,8 +552,14 @@ func (s *session) handleSyn(f *frame.Data) (err error) {
 		return newErr(ProtocolError, fmt.Errorf("received SYN for already-open stream id: 0x%x", f.StreamId()))
 	}
 
-	// update last remote id
-	s.remote.lastId.Store(uint32(f.StreamId()))
+	// Record the highest stream id the remote has opened, for GOAWAY. A
+	// stream sends its SYN with its first write, so a stream opened later
+	// can be first on the wire: never move the id backwards, or a GOAWAY
+	// would tell the remote that streams it already opened were refused.
+	// Only the reader stores it, so this needs no compare-and-swap.
+	if id := uint32(f.StreamId()); id > s.remote.lastId.Load() {
+		s.remote.lastId.Store(id)
+	}
 
 	// make the new stream
 	str := s.config.newStream(s, f.StreamId(), s.config.MaxWindowSize, f.Fin(), false)

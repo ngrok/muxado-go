@@ -94,7 +94,7 @@ func (b *inboundBuffer) Read(p []byte) (n int, err error) {
 		if !b.deadline.IsZero() {
 			// If the deadline is in the past, bail out.
 			// SetDeadline will ensure that we get woken back up if it expires.
-			if time.Until(b.deadline) < 0 {
+			if time.Until(b.deadline) <= 0 {
 				n = 0
 				err = os.ErrDeadlineExceeded
 				break

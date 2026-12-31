@@ -5,6 +5,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -45,9 +46,10 @@ type Heartbeat struct {
 	tolerance int64
 
 	TypedStreamSession
-	config HeartbeatConfig
-	closed chan int
-	cb     func(time.Duration, bool)
+	config    HeartbeatConfig
+	closed    chan struct{} // closed by Close
+	closeOnce sync.Once
+	cb        func(time.Duration, bool)
 
 	onDemand chan chan time.Duration
 }
@@ -64,7 +66,7 @@ func NewHeartbeat(sess TypedStreamSession, cb func(time.Duration, bool), config 
 	return &Heartbeat{
 		TypedStreamSession: sess,
 		config:             *config,
-		closed:             make(chan int, 1),
+		closed:             make(chan struct{}),
 		cb:                 cb,
 		interval:           int64(config.Interval),
 		tolerance:          int64(config.Tolerance),
@@ -78,7 +80,8 @@ func (h *Heartbeat) Accept() (net.Conn, error) {
 }
 
 func (h *Heartbeat) Beat() (time.Duration, bool) {
-	timeout := time.After(time.Duration(h.tolerance))
+	_, tolerance := h.getDurations()
+	timeout := time.After(tolerance)
 	respChan := make(chan time.Duration, 1)
 	select {
 	case <-timeout:
@@ -106,10 +109,7 @@ func (h *Heartbeat) SetTolerance(d time.Duration) {
 }
 
 func (h *Heartbeat) Close() error {
-	select {
-	case h.closed <- 1:
-	default:
-	}
+	h.closeOnce.Do(func() { close(h.closed) })
 	return h.TypedStreamSession.Close()
 }
 
@@ -135,17 +135,38 @@ func (h *Heartbeat) Start() {
 func (h *Heartbeat) check(mark chan time.Duration) {
 	interval, tolerance := h.getDurations()
 	t := time.NewTimer(interval + tolerance)
+	defer t.Stop()
+	timedOut := false // the timer has fired and not been reset since
 	for {
 		select {
 		case <-t.C:
 			// timed out waiting for a response!
 			h.cb(0, true)
+			if mark == nil {
+				// the requester has stopped: no beat will ever reset the
+				// timer, so there is nothing more to report
+				return
+			}
+			timedOut = true
 
-		case dur := <-mark:
+		case dur, ok := <-mark:
+			if !ok {
+				// The requester has stopped: the session died, or the
+				// heartbeat stream failed while the session lives on. No
+				// more marks can come. Still report the missed beat as a
+				// timeout when it is due, as before, since callers act on
+				// it, then return instead of waiting for ever.
+				if timedOut {
+					return
+				}
+				mark = nil
+				continue
+			}
 			h.cb(dur, false)
 			interval, tolerance := h.getDurations()
 
 			t.Reset(interval + tolerance)
+			timedOut = false
 
 		case <-h.closed:
 			return
@@ -158,6 +179,8 @@ func (h *Heartbeat) getDurations() (time.Duration, time.Duration) {
 }
 
 func (h *Heartbeat) requester(mark chan time.Duration) {
+	defer close(mark)
+
 	// open a new stream for the heartbeat
 	stream, err := h.OpenTypedStream(h.config.Type)
 	if err != nil {
@@ -202,12 +225,22 @@ func (h *Heartbeat) requester(mark chan time.Duration) {
 		if respChan != nil {
 			respChan <- latency
 		} else {
-			mark <- time.Since(start)
+			// check stops reading marks once Close is called
+			select {
+			case mark <- latency:
+			case <-h.closed:
+				return
+			}
 		}
 	}
 }
 
 func (h *Heartbeat) responder(s Stream) {
+	// Once the requester stops, close our side too, so that the stream is
+	// removed from the session instead of staying half-open until the
+	// session ends.
+	defer func() { _ = s.Close() }()
+
 	// read the next heartbeat id and respond
 	buf := make([]byte, 4)
 	for {

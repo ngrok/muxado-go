@@ -40,7 +40,8 @@ type stream struct {
 	writer         sync.Mutex     // only one writer at a time
 	writeDeadline  time.Time      // deadline for writes (protected by writer mutex)
 	windowSize     uint32         // max window size
-	frData         frame.Data     // data frame used in writes
+	frData         *frame.Data    // data frame used in writes (protected by writer mutex)
+	frDataImpl     frame.Data     // what frData points to until a write gives up on it
 	halfCloseMutex sync.Mutex     // synchornizes access to half-close tracking state
 	closedState    uint8          // used for determining when both in/out streams are closed
 }
@@ -76,6 +77,7 @@ func newStream(sess sessionPrivate, id frame.StreamId, windowSize uint32, fin bo
 	str.window = &str.windowImpl
 	str.bufImpl.Init(int(windowSize))
 	str.buf = &str.bufImpl
+	str.frData = &str.frDataImpl
 	return str
 }
 
@@ -288,7 +290,13 @@ func (s *stream) write(buf []byte, fin bool) (n int, err error) {
 		}
 
 		// write the frame
-		if err = s.session.writeFrame(&s.frData, s.writeDeadline); err != nil {
+		if err = s.session.writeFrame(s.frData, s.writeDeadline); err != nil {
+			// writeFrame gives up on a timeout or when the session dies,
+			// but the session's writer may already have the frame and still
+			// be writing it out. Leave that frame to the writer and pack
+			// the next one in a new frame, so this stream never changes a
+			// frame header while it is on its way to the transport.
+			s.frData = new(frame.Data)
 			s.writer.Unlock()
 			return
 		}

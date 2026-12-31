@@ -11,7 +11,8 @@ type GoAway struct {
 }
 
 func (f *GoAway) LastStreamId() StreamId {
-	return StreamId(order.Uint32(f.body()))
+	// the top bit is reserved and ignored, as in the frame header
+	return StreamId(order.Uint32(f.body()) & streamMask)
 }
 
 func (f *GoAway) ErrorCode() ErrorCode {

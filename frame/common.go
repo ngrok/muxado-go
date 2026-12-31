@@ -115,7 +115,9 @@ func (f *common) readFrom(r io.Reader) error {
 	f.length = (uint32(b[0])<<16 | uint32(b[1])<<8 | uint32(b[2]))
 	f.ftype = Type(b[3] >> 4)
 	f.flags = Flags(b[3] & flagsMask)
-	f.streamId = StreamId(order.Uint32(b[4:]))
+	// The top bit is reserved: senders must leave it clear and receivers
+	// ignore it, as ngrok-rust's muxado does.
+	f.streamId = StreamId(order.Uint32(b[4:]) & streamMask)
 	return nil
 }
 
@@ -157,7 +159,8 @@ func (f *common) String() string {
 		"FRAME [TYPE: %s | LENGTH: %d | STREAMID: %x | FLAGS: %d",
 		f.Type(), f.Length(), f.StreamId(), f.Flags())
 	if f.Type() != TypeData && f.Type() != TypeGoAway {
-		s += fmt.Sprintf(" | BODY: %x", f.body()[:f.Length()])
+		// only the fixed-size body is held in the frame
+		s += fmt.Sprintf(" | BODY: %x", f.body()[:min(f.Length(), maxFixedBodySize)])
 	}
 	s += "]"
 	return s
