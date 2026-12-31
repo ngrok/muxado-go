@@ -136,8 +136,11 @@ func (s *stream) cancel() {
 		if err := rst.Pack(s.id, frame.ErrorCode(StreamCancelled)); err != nil {
 			return
 		}
-		// the writer lock keeps a Write from sending data after the RST
+		// The writer lock keeps a Write in progress from sending data
+		// after the RST, and the window error fails any Write that takes
+		// the lock after it, before closeWith sets it.
 		s.writer.Lock()
+		s.window.SetError(closeError)
 		_ = s.session.writeFrameTry(rst)
 		s.writer.Unlock()
 	})

@@ -886,3 +886,49 @@ func TestWriteFailureBeforeCloseIsReported(t *testing.T) {
 		t.Fatalf("Wait returned %v, want the transport's error", err)
 	}
 }
+
+// A Write that gets the writer lock after Close has reset the stream sends
+// nothing: no DATA may follow the stream's RST.
+func TestNoDataAfterCancelRst(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	sess := Client(local, nil)
+	defer func() { _ = sess.Close() }()
+	peer := newRawPeer(t, remote)
+
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := str.Write([]byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	s := str.(*stream)
+	s.cancel() // as Close does when its FIN timed out
+	if _, err := s.Write([]byte("after")); err == nil {
+		t.Fatal("Write after the RST succeeded")
+	}
+
+	sawRst := false
+	timeout := time.After(300 * time.Millisecond)
+	for {
+		select {
+		case f := <-peer.frames:
+			if f.streamId != s.id {
+				continue
+			}
+			switch {
+			case f.ftype == frame.TypeRst:
+				sawRst = true
+			case f.ftype == frame.TypeData && sawRst:
+				t.Fatalf("remote saw DATA %q after the RST", f.payload)
+			}
+		case <-timeout:
+			if !sawRst {
+				t.Fatal("remote never saw the RST")
+			}
+			return
+		}
+	}
+}
